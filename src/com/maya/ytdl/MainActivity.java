@@ -22,7 +22,7 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
-// MayaMadi Downloader (MMD) 1.8 — Activity cuma UI. Download jalan
+// MayaMadi Downloader (MMD) 1.9 — Activity cuma UI. Download jalan
 // di DownloadService (foreground service), jadi app diminimalkan /
 // digeser dari recent tidak membatalkan download lagi. Paste link ->
 // app deteksi otomatis sumbernya (YouTube/FB/X/web/HLS/file): video

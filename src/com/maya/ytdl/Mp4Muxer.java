@@ -47,6 +47,10 @@ public final class Mp4Muxer {
         public int audioSamples;
         public int chunks;
         public double durationSec;
+        // Statistik jalur salin (v1.9, buat diagnosis kecepatan):
+        public long transferToCalls;
+        public long manualBytes;
+        public int smallTransferFallbacks;
     }
 
     private static final int BLOCK_SECONDS = 30;
@@ -772,11 +776,12 @@ public final class Mp4Muxer {
         writeFully(out, mdatHdr);
 
         long copied = 0;
+        CopyStats stats = new CopyStats();
         for (Chunk c : chunks) {
             if (progress != null && progress.isCancelled()) {
                 throw new MuxException("dibatalkan");
             }
-            copied += copyChunk(c, out);
+            copied += copyChunk(c, out, stats);
             if (progress != null) {
                 progress.onProgress(copied, totalBytes);
             }
@@ -785,6 +790,9 @@ public final class Mp4Muxer {
 
         Result r = new Result();
         r.bytesCopied = copied;
+        r.transferToCalls = stats.transferToCalls;
+        r.manualBytes = stats.manualBytes;
+        r.smallTransferFallbacks = stats.smallTransferFallbacks;
         r.videoSamples = video.sampleSizes.length;
         r.audioSamples = audio.sampleSizes.length;
         r.chunks = chunks.size();
@@ -805,9 +813,20 @@ public final class Mp4Muxer {
         return b.array();
     }
 
+    private static final class CopyStats {
+        long transferToCalls;
+        long manualBytes;
+        int smallTransferFallbacks;
+    }
+
     // Salin sample satu chunk; sample yang kontigu di sumber digabung
     // jadi satu transferTo (sendfile), jadi panggilan salinnya sedikit.
-    private static long copyChunk(Chunk c, FileChannel out) throws IOException {
+    // v1.9: kalau transferTo balik potongan kecil berulang (target
+    // FUSE/MediaStore menolak sendfile utuh, kejadian di HP Madi:
+    // gabung cuma 1 MB/s), sisa run langsung disalin manual buffer
+    // 4 MB, tidak diteruskan potongan kecilnya.
+    private static long copyChunk(Chunk c, FileChannel out,
+                                  CopyStats stats) throws IOException {
         Track t = c.track;
         long copied = 0;
         int i = c.firstSample;
@@ -824,10 +843,21 @@ public final class Mp4Muxer {
             long remaining = runEnd - runStart;
             while (remaining > 0) {
                 long n = t.ch.transferTo(pos, remaining, out);
+                stats.transferToCalls++;
                 if (n <= 0) {
-                    // transferTo tidak maju (mis. target FUSE menolak
-                    // sendfile): salin manual per buffer besar.
+                    // transferTo tidak maju sama sekali: manual.
                     n = copyManual(t.ch, pos, remaining, out);
+                    stats.manualBytes += n;
+                } else if (n < 256 * 1024 && remaining - n > 1024 * 1024) {
+                    // Sendfile cuma maju sedikit padahal sisa run
+                    // masih besar: jalur lambat, ganti manual.
+                    stats.smallTransferFallbacks++;
+                    pos += n;
+                    remaining -= n;
+                    copied += n;
+                    long m = copyManual(t.ch, pos, remaining, out);
+                    stats.manualBytes += m;
+                    n = m;
                 }
                 pos += n;
                 remaining -= n;
@@ -838,7 +868,7 @@ public final class Mp4Muxer {
     }
 
     private static final ByteBuffer copyBuf =
-            ByteBuffer.allocateDirect(1024 * 1024);
+            ByteBuffer.allocateDirect(4 * 1024 * 1024);
 
     private static long copyManual(FileChannel src, long pos, long remaining,
                                    FileChannel out) throws IOException {

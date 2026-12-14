@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.8** (versionCode 8) · Package: `com.maya.ytdl` ·
+Versi: **1.9** (versionCode 9) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -15,6 +15,10 @@ Copyright (C) 2026 Madi & Maya
   Video+audio yang terpisah dari YouTube digabung otomatis pakai
   muxer MP4 sendiri (salin byte langsung, target 1 GB di bawah
   30 detik), fallback ke MediaMuxer Android kalau perlu.
+  Sejak 1.9 gabungan ditulis ke penyimpanan internal app dulu
+  (di 1.8 mux langsung ke MediaStore lewat FUSE cuma 1 MB/s di
+  sebagian HP), baru dipindah ke folder Download sekali jalan
+  dengan progres tahap pindah.
 - **Facebook** — video publik HD/SD dari link `facebook.com` /
   `fb.watch`, tanpa login.
 - **X (Twitter)** — video dari postingan publik, varian MP4 sesuai
@@ -64,13 +68,13 @@ Copyright (C) 2026 Madi & Maya
 
 Tanpa Gradle. Butuh Android SDK build-tools 34, JDK 17, dan jar
 dependensi NewPipeExtractor dkk di folder `../libs` relatif terhadap
-folder ini (lihat `build-v8.py`).
+folder ini (lihat `build-v9.py`).
 
 ```bash
-python3 build-v8.py
+python3 build-v9.py
 ```
 
-Hasilnya `MMD-Android-v1.8.apk` di folder induk, ditandatangani
+Hasilnya `MMD-Android-v1.9.apk` di folder induk, ditandatangani
 debug keystore lokal (`~/.android/debug.keystore`). Ikon launcher
 PNG tidak disertakan di repo ini; sediakan `res/mipmap-*/ic_launcher*.png`
 sendiri sebelum build.

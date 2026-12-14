@@ -18,7 +18,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.IBinder;
-import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 
@@ -47,7 +46,7 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-// MayaMadi Downloader (MMD) 1.8 - download jalan di Foreground Service,
+// MayaMadi Downloader (MMD) 1.9 - download jalan di Foreground Service,
 // bukan di
 // Activity. Jadi app diminimalkan / digeser dari recent TIDAK membatalkan
 // download (di v4 onDestroy Activity membatalkan semuanya).
@@ -65,6 +64,12 @@ import java.util.regex.Pattern;
 //   Download 24 koneksi chunk 512 KB keep-alive. Multi-sumber:
 //   YouTube, Facebook, X, halaman web (og:video), HLS, dan file
 //   langsung apa pun. Progres % + MB/s + ETA di semua jalur.
+// - 1.9: di HP Madi gabung 1.8 malah 1 MB/s karena mux langsung ke
+//   MediaStore FileDescriptor lewat FUSE (transferTo jatuh ke
+//   potongan kecil). Sekarang gabung SELALU ke file internal app
+//   dulu (sendfile beneran), baru dipindah ke Download sekali jalan
+//   buffer 4 MB + progres tahap pindah. Log menampilkan jalur salin
+//   + kecepatan tiap tahap (gabung, pindah).
 public class DownloadService extends Service {
 
     public static final String ACTION_START = "com.maya.ytdl.START";
@@ -424,31 +429,22 @@ public class DownloadService extends Service {
             DownloadState.setStatus("Lagi gabung video + audio... 0%");
             DownloadState.setProgress(92);
             updateNotification("Lagi gabung video + audio... 0%", 92);
-            // Gabung cepat pakai muxer sendiri langsung ke Download.
-            // Gagal -> muxer sendiri ke file sementara -> MediaMuxer
-            // v7 langsung -> MediaMuxer ke file sementara -> 2 file.
-            boolean merged = fastMergeToDownloads(tmpVideo, tmpAudio,
-                    safeName(title) + ".mp4");
-            if (!merged && !cancelRequested) {
-                tmpMerged = new File(getCacheDir(), "tmp_merged.mp4");
-                merged = fastMergeToFile(tmpVideo, tmpAudio, tmpMerged);
-                if (merged) {
-                    saveToDownloads(tmpMerged, safeName(title) + ".mp4",
-                            "video/mp4");
-                }
-            }
+            // v1.9: gabung SELALU ke file internal app dulu (cacheDir,
+            // jalur file biasa), baru dipindah ke folder Download
+            // sekali jalan. Di 1.8 mux langsung ke MediaStore
+            // FileDescriptor lewat FUSE dan di HP Madi cuma 1 MB/s.
+            // Gagal -> MediaMuxer ke file internal -> 2 file.
+            tmpMerged = chooseMergeFile(
+                    tmpVideo.length() + tmpAudio.length());
+            boolean merged = fastMergeToFile(tmpVideo, tmpAudio,
+                    tmpMerged);
             if (!merged && !cancelRequested) {
                 log("Muxer cepat gagal, fallback MediaMuxer...");
-                merged = mergeToDownloads(tmpVideo, tmpAudio,
-                        safeName(title) + ".mp4");
-            }
-            if (!merged && !cancelRequested) {
-                tmpMerged = new File(getCacheDir(), "tmp_merged.mp4");
                 merged = mergeMp4(tmpVideo, tmpAudio, tmpMerged);
-                if (merged) {
-                    saveToDownloads(tmpMerged, safeName(title) + ".mp4",
-                            "video/mp4");
-                }
+            }
+            if (merged && !cancelRequested) {
+                moveMergedToDownloads(tmpMerged,
+                        safeName(title) + ".mp4");
             }
             if (cancelRequested) {
                 throw new ParallelDownloader.CancelledException();
@@ -729,8 +725,9 @@ public class DownloadService extends Service {
                         + "% \u2022 " + String.format(java.util.Locale.US,
                                 "%.0f MB/s", mbps);
                 DownloadState.setStatus(text);
-                DownloadState.setProgress(92 + pct * 7 / 100);
-                updateNotification(text, 92 + pct * 7 / 100);
+                // Gabung 92-96%, tahap pindah ke Download 96-99%.
+                DownloadState.setProgress(92 + pct * 4 / 100);
+                updateNotification(text, 92 + pct * 4 / 100);
             }
 
             @Override
@@ -740,75 +737,131 @@ public class DownloadService extends Service {
         };
     }
 
-    private boolean fastMergeToDownloads(File videoFile, File audioFile,
-                                         String fileName) {
-        if (Build.VERSION.SDK_INT < 26) {
-            return false;
+    // File tujuan gabungan: penyimpanan internal app (cacheDir, jalur
+    // file biasa non-FUSE) supaya transferTo benar-benar sendfile.
+    // Kalau ruang internal tidak cukup, pakai folder eksternal app.
+    private File chooseMergeFile(long neededBytes) {
+        File cache = getCacheDir();
+        long free = cache.getUsableSpace();
+        if (free > neededBytes + 64L * 1024 * 1024) {
+            log("Gabung ke file internal app (cache, bebas "
+                    + formatSize(free) + ")...");
+            return new File(cache, "tmp_merged.mp4");
         }
-        Uri uri = null;
-        ParcelFileDescriptor pfd = null;
-        try {
+        File ext = getExternalFilesDir(null);
+        if (ext != null) {
+            log("Ruang internal kurang (" + formatSize(free)
+                    + "), gabung ke folder eksternal app...");
+            return new File(ext, "tmp_merged.mp4");
+        }
+        log("Ruang internal kurang (" + formatSize(free)
+                + "), tetap gabung ke cache...");
+        return new File(cache, "tmp_merged.mp4");
+    }
+
+    // Pindah hasil gabungan ke folder Download sekali jalan, dengan
+    // progres % + MB/s. Android 9 ke bawah: rename kalau bisa.
+    // Android 10+: entri MediaStore + salin stream buffer 4 MB
+    // (tulis sekuensial potongan besar, bukan transferTo ke FD FUSE
+    // yang jatuh ke potongan kecil).
+    private void moveMergedToDownloads(File merged, String fileName)
+            throws IOException {
+        long total = merged.length();
+        long startMs = System.currentTimeMillis();
+        log("Pindah hasil gabungan ke Download (" + formatSize(total)
+                + ")...");
+        DownloadState.setStatus("Lagi pindah ke Download... 0%");
+        DownloadState.setProgress(96);
+        updateNotification("Lagi pindah ke Download... 0%", 96);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentValues v = new ContentValues();
             v.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
             v.put(MediaStore.Downloads.MIME_TYPE, "video/mp4");
             v.put(MediaStore.Downloads.RELATIVE_PATH,
                     Environment.DIRECTORY_DOWNLOADS);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                v.put(MediaStore.Downloads.IS_PENDING, 1);
-            }
-            uri = getContentResolver().insert(
+            v.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
             if (uri == null) {
-                return false;
+                throw new IOException("MediaStore insert gagal.");
             }
-            pfd = getContentResolver().openFileDescriptor(uri, "rw");
-            if (pfd == null) {
-                throw new IOException("openFileDescriptor gagal.");
-            }
-            log("Gabung cepat (muxer sendiri) langsung ke Download...");
-            long startMs = System.currentTimeMillis();
-            FileOutputStream fos =
-                    new FileOutputStream(pfd.getFileDescriptor());
-            Mp4Muxer.Result r = Mp4Muxer.mux(videoFile, audioFile,
-                    fos.getChannel(), mergeProgress(startMs));
-            fos.close();
-            pfd.close();
-            pfd = null;
-            logMergeResult(r, startMs);
-            if (!verifyMergedUri(uri)) {
-                getContentResolver().delete(uri, null, null);
-                return false;
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                try (OutputStream os =
+                             getContentResolver().openOutputStream(uri);
+                     InputStream is = new FileInputStream(merged)) {
+                    if (os == null) {
+                        throw new IOException("openOutputStream gagal.");
+                    }
+                    copyStreamProgress(is, os, total, startMs);
+                }
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.Downloads.IS_PENDING, 0);
                 getContentResolver().update(uri, done, null, null);
-            }
-            log("Disimpan: " + fileName);
-            return true;
-        } catch (Exception e) {
-            log("Gabung cepat langsung gagal (" + e.getMessage() + ")");
-            if (uri != null) {
+            } catch (IOException | RuntimeException e) {
                 try {
                     getContentResolver().delete(uri, null, null);
                 } catch (Exception ignored) {
                 }
+                throw e;
             }
-            return false;
-        } finally {
-            if (pfd != null) {
-                try {
-                    pfd.close();
-                } catch (Exception ignored) {
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS);
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            File dest = new File(dir, fileName);
+            if (!merged.renameTo(dest)) {
+                try (InputStream is = new FileInputStream(merged);
+                     OutputStream os = new FileOutputStream(dest)) {
+                    copyStreamProgress(is, os, total, startMs);
                 }
             }
+            MediaScannerConnection.scanFile(this,
+                    new String[]{dest.getAbsolutePath()}, null, null);
         }
+        double secs = (System.currentTimeMillis() - startMs) / 1000.0;
+        log(String.format(java.util.Locale.US,
+                "Pindah selesai %.1f dtk (%.0f MB, %.0f MB/s).",
+                secs, total / 1048576.0,
+                total / 1048576.0 / Math.max(0.1, secs)));
+        log("Disimpan: " + fileName);
+    }
+
+    private void copyStreamProgress(InputStream in, OutputStream out,
+                                    long total, long startMs)
+            throws IOException {
+        byte[] buf = new byte[4 * 1024 * 1024];
+        long done = 0;
+        long lastMs = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            if (cancelRequested) {
+                throw new IOException("dibatalkan");
+            }
+            out.write(buf, 0, n);
+            done += n;
+            long now = System.currentTimeMillis();
+            if (total > 0 && now - lastMs >= 300) {
+                lastMs = now;
+                int pct = (int) Math.min(99, done * 100 / total);
+                double mbps = done / 1048576.0
+                        / Math.max(1, now - startMs) * 1000.0;
+                String text = "Lagi pindah ke Download... " + pct
+                        + "% \u2022 " + String.format(java.util.Locale.US,
+                                "%.0f MB/s", mbps);
+                DownloadState.setStatus(text);
+                DownloadState.setProgress(96 + pct * 3 / 100);
+                updateNotification(text, 96 + pct * 3 / 100);
+            }
+        }
+        out.flush();
     }
 
     private boolean fastMergeToFile(File videoFile, File audioFile,
                                     File outFile) {
         try {
-            log("Gabung cepat (muxer sendiri) ke file sementara...");
+            log("Gabung cepat (muxer sendiri) ke file internal...");
             long startMs = System.currentTimeMillis();
             Mp4Muxer.Result r;
             try (FileOutputStream fos = new FileOutputStream(outFile)) {
@@ -832,74 +885,10 @@ public class DownloadService extends Service {
                 "Gabung selesai %.1f dtk (%.0f MB, %.0f MB/s).",
                 secs, r.bytesCopied / 1048576.0,
                 r.bytesCopied / 1048576.0 / Math.max(0.1, secs)));
-    }
-
-    // Mux langsung ke entri MediaStore Downloads lewat FileDescriptor
-    // (API 26+), jadi hasil gabungan tidak perlu disalin ulang utuh
-    // (~1 GB buat video 2 jam). Gagal/batal: entri parsial dihapus.
-    private boolean mergeToDownloads(File videoFile, File audioFile,
-                                     String fileName) {
-        if (Build.VERSION.SDK_INT < 26) {
-            return false;
-        }
-        Uri uri = null;
-        ParcelFileDescriptor pfd = null;
-        try {
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-            v.put(MediaStore.Downloads.MIME_TYPE, "video/mp4");
-            v.put(MediaStore.Downloads.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                v.put(MediaStore.Downloads.IS_PENDING, 1);
-            }
-            uri = getContentResolver().insert(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-            if (uri == null) {
-                return false;
-            }
-            pfd = getContentResolver().openFileDescriptor(uri, "rw");
-            if (pfd == null) {
-                throw new IOException("openFileDescriptor gagal.");
-            }
-            MediaMuxer muxer = new MediaMuxer(pfd.getFileDescriptor(),
-                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            boolean ok = runMerge(videoFile, audioFile, muxer);
-            pfd.close();
-            pfd = null;
-            if (!ok) {
-                getContentResolver().delete(uri, null, null);
-                return false;
-            }
-            if (!verifyMergedUri(uri)) {
-                getContentResolver().delete(uri, null, null);
-                return false;
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ContentValues done = new ContentValues();
-                done.put(MediaStore.Downloads.IS_PENDING, 0);
-                getContentResolver().update(uri, done, null, null);
-            }
-            log("Disimpan: " + fileName);
-            return true;
-        } catch (Exception e) {
-            log("Gabung langsung ke Download gagal (" + e.getMessage()
-                    + "), coba file sementara...");
-            if (uri != null) {
-                try {
-                    getContentResolver().delete(uri, null, null);
-                } catch (Exception ignored) {
-                }
-            }
-            return false;
-        } finally {
-            if (pfd != null) {
-                try {
-                    pfd.close();
-                } catch (Exception ignored) {
-                }
-            }
-        }
+        log("Jalur salin gabung: transferTo " + r.transferToCalls
+                + " panggilan, manual " + formatSize(r.manualBytes)
+                + ", fallback potongan kecil "
+                + r.smallTransferFallbacks + "x.");
     }
 
     private boolean mergeMp4(File videoFile, File audioFile, File outFile) {
@@ -1074,22 +1063,6 @@ public class DownloadService extends Service {
         }
     }
 
-    private boolean verifyMergedUri(Uri uri) {
-        MediaExtractor ex = new MediaExtractor();
-        try {
-            ex.setDataSource(this, uri, null);
-            return verifyTracks(ex, -1);
-        } catch (Exception e) {
-            log("ERROR verifikasi gabungan: " + e.getMessage());
-            return false;
-        } finally {
-            try {
-                ex.release();
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
     private boolean verifyTracks(MediaExtractor ex, long sizeBytes) {
         boolean hasVideo = selectTrack(ex, "video/") >= 0;
         boolean hasAudio = selectTrack(ex, "audio/") >= 0;
@@ -1148,7 +1121,7 @@ public class DownloadService extends Service {
 
     private static void copyStream(InputStream in, OutputStream out)
             throws IOException {
-        byte[] buf = new byte[262144];
+        byte[] buf = new byte[1024 * 1024];
         int n;
         while ((n = in.read(buf)) != -1) {
             out.write(buf, 0, n);
