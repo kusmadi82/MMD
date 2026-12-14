@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.13** (versionCode 13) · Package: `com.maya.ytdl` ·
+Versi: **1.14** (versionCode 14) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -35,7 +35,9 @@ Copyright (C) 2026 Madi & Maya
   ID video ketemu, lalu `playable_url` / `browser_native_*_url` /
   `og:video` diparse dari HTML. Log mencatat status HTTP + pola
   yang ketemu tiap percobaan. Video privat/wajib login tetap tidak
-  bisa — app tidak minta password/cookie.
+  bisa — app tidak minta password/cookie. Sejak 1.14 pesan gagal
+  di status utama ringkas; daftar percobaan FB yang panjang hanya
+  tampil di kotak log, tidak memenuhi layar.
 - **X (Twitter)** — video dari postingan publik, varian MP4 sesuai
   pilihan kualitas, tanpa login.
 - **Halaman web umum** — dicari videonya otomatis dari `og:video`,

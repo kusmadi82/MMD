@@ -36,8 +36,17 @@ public final class SourceResolver {
     }
 
     public static class ResolveException extends IOException {
+        // Diagnostik panjang (mis. daftar percobaan FB): hanya buat
+        // kotak log, TIDAK ditampilkan di teks status utama (v1.14).
+        public final String detail;
+
         public ResolveException(String msg) {
+            this(msg, null);
+        }
+
+        public ResolveException(String msg, String detail) {
             super(msg);
+            this.detail = detail;
         }
     }
 
@@ -52,7 +61,7 @@ public final class SourceResolver {
     // sidik jari TLS tidak cocok dengan UA browser (terbukti 14 Des 2026:
     // UA Chrome/Mozilla -> 403, UA app/Dalvik -> 302 ke mirror).
     static final String UA_APP =
-            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.13";
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.14";
 
     private SourceResolver() {
     }
@@ -182,7 +191,7 @@ public final class SourceResolver {
     // UA app polos (buat mengikuti redirect share/fb.watch sampai ID
     // ketemu) -> m.facebook UA app -> UA desktop terakhir. Tiap
     // percobaan dicatat (status, URL akhir, pola ketemu) buat log.
-    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.13";
+    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.14";
 
     private static final class FbPage {
         int status = -1;
@@ -265,14 +274,18 @@ public final class SourceResolver {
                 return r;
             }
         }
+        // v1.14: status utama ringkas saja; daftar percobaan panjang
+        // masuk detail -> kotak log. Bukti 14 Des 21:10 di HP Madi:
+        // pesan + diagnostik ditumpahkan ke status sampai memenuhi
+        // layar. Halaman reel itu sendiri shell logged-out tanpa
+        // media sama sekali (inventarisasi VM: judul "Facebook",
+        // tanpa og:video/playable_url, fbcdn cuma static js/css) —
+        // bukan manifest DASH yang kelewat parser.
         throw new ResolveException(
-                "Video Facebook tidak ketemu dari jaringan ini. "
-                + "Kemungkinan video privat / wajib login / dibatasi "
-                + "wilayah — tanpa login memang tidak bisa diunduh, dan "
-                + "app ini tidak minta password/cookie. Kalau videonya "
-                + "publik, coba salin link dari tombol Share di video "
-                + "yang sedang terbuka (reel/videos), bukan dari feed.\n"
-                + "FB percobaan: " + joinDiag(diag));
+                "Video Facebook tidak bisa diunduh tanpa login "
+                + "(privat / wajib login / dibatasi wilayah). "
+                + "Detail percobaan ada di log di bawah.",
+                "FB percobaan: " + joinDiag(diag));
     }
 
     private static void addFbAttempt(List<String[]> attempts,

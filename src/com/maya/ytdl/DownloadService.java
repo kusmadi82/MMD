@@ -314,8 +314,17 @@ public class DownloadService extends Service {
                 DownloadState.setStatus("Dibatalkan.");
                 log("Dibatalkan.");
             } else {
-                DownloadState.setStatus("Gagal: " + e.getMessage());
-                log("ERROR: " + e.getMessage());
+                // v1.14: status utama ringkas; pesan panjang /
+                // diagnostik hanya masuk kotak log.
+                String msg = e.getMessage() == null
+                        ? e.getClass().getSimpleName() : e.getMessage();
+                String detail = e instanceof SourceResolver.ResolveException
+                        ? ((SourceResolver.ResolveException) e).detail : null;
+                DownloadState.setStatus("Gagal: " + shortStatus(msg));
+                log("ERROR: " + msg);
+                if (detail != null && !detail.isEmpty()) {
+                    log(detail);
+                }
             }
             DownloadState.setProgress(0);
         } finally {
@@ -1185,6 +1194,20 @@ public class DownloadService extends Service {
 
     private void log(String s) {
         DownloadState.appendLog(s);
+    }
+
+    // Status utama maksimal ~2 baris: ambil baris pertama, potong
+    // kalau kepanjangan. Versi lengkapnya selalu masuk log.
+    private static String shortStatus(String msg) {
+        String s = msg.trim();
+        int nl = s.indexOf('\n');
+        if (nl >= 0) {
+            s = s.substring(0, nl).trim();
+        }
+        if (s.length() > 180) {
+            s = s.substring(0, 177).trim() + "... (detail di log)";
+        }
+        return s;
     }
 
     // ---- Foreground service: notifikasi + wakelock ----

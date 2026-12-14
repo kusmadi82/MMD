@@ -16,7 +16,7 @@ public final class DownloadState {
             "Siap. Tempel link YouTube, pilih format, klik DOWNLOAD.";
 
     private static final StringBuilder logBuf = new StringBuilder(
-            "MMD v1.13 siap. Log proses tampil di sini.\n");
+            "MMD v1.14 siap. Log proses tampil di sini.\n");
     private static Listener listener;
 
     private DownloadState() {

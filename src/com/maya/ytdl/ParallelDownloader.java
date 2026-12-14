@@ -66,7 +66,7 @@ public class ParallelDownloader {
     // Host di belakang Cloudflare (SourceForge dkk) membalas 403
     // challenge buat UA Chrome palsu; pakai UA app buat host itu.
     private static final String UA_APP =
-            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.13";
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.14";
 
     private static String uaFor(String urlStr) {
         String h = SourceResolver.hostOf(urlStr);
