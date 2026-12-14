@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MayaMadi Downloader (MMD)</string>
+    <string-array name="formats">
+        <item>Video 1080p (MP4)</item>
+        <item>Video 720p (MP4)</item>
+        <item>Video 360p (MP4)</item>
+        <item>Audio MP3</item>
+        <item>Audio M4A</item>
+    </string-array>
+</resources>

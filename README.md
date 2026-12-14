@@ -1,2 +1,95 @@
-# MMD
-MayaMadi Downloader
+# MayaMadi Downloader (MMD)
+
+Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
+app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
+kecepatan MB/s, dan ETA — di UI maupun notifikasi.
+
+Versi: **1.8** (versionCode 8) · Package: `com.maya.ytdl` ·
+Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
+
+Copyright (C) 2026 Madi & Maya
+
+## Fitur
+
+- **YouTube** — video 1080p / 720p / 360p (MP4 bersuara) dan audio.
+  Video+audio yang terpisah dari YouTube digabung otomatis pakai
+  muxer MP4 sendiri (salin byte langsung, target 1 GB di bawah
+  30 detik), fallback ke MediaMuxer Android kalau perlu.
+- **Facebook** — video publik HD/SD dari link `facebook.com` /
+  `fb.watch`, tanpa login.
+- **X (Twitter)** — video dari postingan publik, varian MP4 sesuai
+  pilihan kualitas, tanpa login.
+- **Halaman web umum** — dicari videonya otomatis dari `og:video`,
+  `twitter:player:stream`, atau tag `<video>` / `<source>`.
+- **Stream HLS (.m3u8)** — segmen diunduh paralel lalu digabung;
+  AES-128 standar didukung, DRM (Widevine/FairPlay) tidak bisa.
+- **File apa aja** — ZIP, RAR, 7z, APK, PDF, gambar, audio, dokumen,
+  dll. Nama file dari Content-Disposition / ujung URL, ekstensi dari
+  Content-Type kalau URL tidak punya.
+- **Pilihan kualitas video** muncul buat link video; **file langsung**
+  tampil nama + ukurannya lalu tinggal klik DOWNLOAD.
+- **Download ngebut** — 24 koneksi paralel, chunk Range 512 KB,
+  koneksi HTTP dipakai ulang (keep-alive) buat menembus throttle
+  per-koneksi. Kena 403/429 dihadapi backoff, bukan makin ngegas.
+- **Download di latar** — jalan di foreground service dengan
+  notifikasi progres + tombol STOP. App diminimalkan atau digeser
+  dari recent tidak membatalkan download.
+- **Resume** — koneksi putus di tengah chunk dilanjutkan dari byte
+  terakhir, bukan dari nol.
+- **Progres lengkap** — persen, MB/s, ETA, dan bar progres di UI dan
+  notifikasi untuk semua jalur: video, gabung, HLS, dan file biasa.
+- Hasil unduhan disimpan ke folder **Download** HP.
+
+## Cara pakai
+
+1. Salin link (YouTube / Facebook / X / halaman web / file apa pun).
+2. Buka MMD, klik **Paste** (atau tempel manual). App langsung
+   mendeteksi sumbernya:
+   - Video → pilih kualitas (1080p / 720p / 360p / Audio).
+   - File → nama dan ukuran tampil, tanpa pilihan kualitas.
+3. Klik **DOWNLOAD**. Progres kelihatan di app dan notifikasi.
+   App boleh diminimalkan; berhentiin pakai tombol **STOP**.
+
+## Batas (jujur)
+
+- Video Facebook/X yang **privat atau wajib login** tidak bisa
+  diunduh. App ini tidak pernah minta password atau cookie akun.
+- Stream **DRM** (Widevine/FairPlay) tidak bisa diunduh.
+- Halaman web yang videonya dimuat player JavaScript khusus mungkin
+  tidak ketemu videonya — app akan bilang jujur di log.
+- Audio "MP3" dari YouTube adalah audio asli YouTube (m4a/opus);
+  MP3 murni butuh converter yang tidak disertakan.
+
+## Cara build manual
+
+Tanpa Gradle. Butuh Android SDK build-tools 34, JDK 17, dan jar
+dependensi NewPipeExtractor dkk di folder `../libs` relatif terhadap
+folder ini (lihat `build-v8.py`).
+
+```bash
+python3 build-v8.py
+```
+
+Hasilnya `MMD-Android-v1.8.apk` di folder induk, ditandatangani
+debug keystore lokal (`~/.android/debug.keystore`). Ikon launcher
+PNG tidak disertakan di repo ini; sediakan `res/mipmap-*/ic_launcher*.png`
+sendiri sebelum build.
+
+Struktur sumber:
+
+- `src/com/maya/ytdl/MainActivity.java` — UI + deteksi link.
+- `src/com/maya/ytdl/DownloadService.java` — foreground service,
+  routing sumber, progres, notifikasi.
+- `src/com/maya/ytdl/ParallelDownloader.java` — downloader Range
+  paralel 24 koneksi chunk 512 KB.
+- `src/com/maya/ytdl/Mp4Muxer.java` — muxer MP4 murni Java
+  (gabung video+audio cepat).
+- `src/com/maya/ytdl/SourceResolver.java` — deteksi + resolusi
+  FB/X/web/file langsung.
+- `src/com/maya/ytdl/HlsDownloader.java` — pengunduh HLS.
+- `src/com/maya/ytdl/StreamPicker.java`, `AndroidClient.java` —
+  pemilihan stream YouTube.
+
+## Lisensi
+
+GNU General Public License v3.0 (GPL-3.0). Lihat [LICENSE](LICENSE).

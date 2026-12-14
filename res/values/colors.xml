@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#1A1D23</color>
+    <color name="colorPrimaryDark">#12141A</color>
+    <color name="colorAccent">#E85D8A</color>
+    <color name="inputBg">#2D3038</color>
+    <color name="btnBg">#3A3D42</color>
+    <color name="logBg">#121212</color>
+    <color name="logText">#A5D6A7</color>
+    <color name="textPrimary">#E8E8E8</color>
+    <color name="textMuted">#9AA0A6</color>
+</resources>

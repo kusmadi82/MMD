@@ -1,0 +1,807 @@
+package com.maya.ytdl;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// Deteksi + resolusi sumber selain YouTube (MMD 1.8): Facebook, X,
+// halaman web umum (og:video / <video>), link HLS, dan file langsung
+// apa pun (zip/apk/pdf/gambar/dll). Tanpa login, tanpa cookie akun:
+// video FB/X yang privat / wajib login memang tidak bisa diambil dan
+// dilaporkan jujur, tidak pernah minta password/cookie pengguna.
+// Murni Java supaya bisa diuji di JVM.
+public final class SourceResolver {
+
+    public enum Kind {
+        YOUTUBE, FACEBOOK, X, HLS, DIRECT_VIDEO, DIRECT_AUDIO,
+        DIRECT_FILE, WEBPAGE
+    }
+
+    public static final class Result {
+        public Kind kind;
+        public String mediaUrl;   // URL file/stream yang diunduh
+        public String title;      // judul halaman kalau ada
+        public String fileName;   // nama file tujuan (dengan ekstensi)
+        public String mime;
+        public long sizeBytes = -1;
+        public String note;       // catatan jujur buat log
+    }
+
+    public static class ResolveException extends IOException {
+        public ResolveException(String msg) {
+            super(msg);
+        }
+    }
+
+    private static final String UA_DESKTOP =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            + "(KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+    private static final String UA_MOBILE =
+            "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 "
+            + "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+
+    private SourceResolver() {
+    }
+
+    // ---------- deteksi dari URL saja (tanpa jaringan) ----------
+
+    public static Kind detect(String url) {
+        String host = hostOf(url);
+        String path = pathOf(url).toLowerCase(Locale.US);
+        if (host.equals("youtube.com") || host.endsWith(".youtube.com")
+                || host.equals("youtu.be") || host.equals("youtube-nocookie.com")
+                || host.endsWith(".youtube-nocookie.com")) {
+            return Kind.YOUTUBE;
+        }
+        if (host.equals("facebook.com") || host.endsWith(".facebook.com")
+                || host.equals("fb.watch") || host.equals("fb.com")
+                || host.endsWith(".fb.com")) {
+            return Kind.FACEBOOK;
+        }
+        if (host.equals("x.com") || host.endsWith(".x.com")
+                || host.equals("twitter.com") || host.endsWith(".twitter.com")
+                || host.equals("t.co")) {
+            return Kind.X;
+        }
+        if (path.endsWith(".m3u8")) {
+            return Kind.HLS;
+        }
+        String ext = extensionOf(path);
+        if (isVideoExt(ext)) {
+            return Kind.DIRECT_VIDEO;
+        }
+        if (isAudioExt(ext)) {
+            return Kind.DIRECT_AUDIO;
+        }
+        if (!ext.isEmpty() && !ext.equals("html") && !ext.equals("htm")
+                && !ext.equals("php") && !ext.equals("asp")
+                && !ext.equals("aspx") && !ext.equals("jsp")) {
+            return Kind.DIRECT_FILE;
+        }
+        return Kind.WEBPAGE;
+    }
+
+    public static String kindLabel(Kind k) {
+        switch (k) {
+            case YOUTUBE: return "YouTube";
+            case FACEBOOK: return "Facebook";
+            case X: return "X (Twitter)";
+            case HLS: return "Stream HLS";
+            case DIRECT_VIDEO: return "Video langsung";
+            case DIRECT_AUDIO: return "Audio langsung";
+            case DIRECT_FILE: return "File langsung";
+            default: return "Halaman web";
+        }
+    }
+
+    // ---------- resolusi penuh (jaringan) ----------
+
+    // maxHeight: 1080/720/360 buat pilihan kualitas; 0 = terbaik.
+    public static Result resolve(String url, int maxHeight)
+            throws IOException {
+        Kind kind = detect(url);
+        switch (kind) {
+            case FACEBOOK:
+                return resolveFacebook(url, maxHeight);
+            case X:
+                return resolveX(url, maxHeight);
+            case HLS: {
+                Result r = new Result();
+                r.kind = Kind.HLS;
+                r.mediaUrl = url;
+                r.fileName = baseNameFromUrl(url, "stream") + ".mp4";
+                r.mime = "video/mp4";
+                return r;
+            }
+            case DIRECT_VIDEO:
+            case DIRECT_AUDIO:
+            case DIRECT_FILE:
+                return resolveDirect(url, kind);
+            case WEBPAGE:
+                return resolveWebpage(url, maxHeight);
+            default:
+                throw new ResolveException("Sumber YouTube ditangani jalur lain.");
+        }
+    }
+
+    // Probe ringan buat UI: nama + ukuran file langsung (HEAD).
+    // Mengembalikan null kalau bukan file langsung / probe gagal.
+    public static Result probeDirect(String url) {
+        try {
+            Kind k = detect(url);
+            if (k == Kind.YOUTUBE || k == Kind.FACEBOOK || k == Kind.X) {
+                return null;
+            }
+            Result r = resolveDirect(url, k == Kind.WEBPAGE
+                    ? Kind.DIRECT_FILE : k);
+            if (r.mime != null && r.mime.startsWith("text/html")) {
+                return null;
+            }
+            return r;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ---------- Facebook ----------
+
+    private static Result resolveFacebook(String url, int maxHeight)
+            throws IOException {
+        String html = fetchText(url, UA_DESKTOP, 4 * 1024 * 1024);
+        String media = null;
+        String quality = "";
+        // Urutan: HD dulu kalau diminta >=720, selain itu SD cukup.
+        String[] hdKeys = {"browser_native_hd_url", "playable_url_quality_hd",
+                "hd_src", "hdSrc"};
+        String[] sdKeys = {"browser_native_sd_url", "playable_url",
+                "sd_src", "sdSrc"};
+        if (maxHeight == 0 || maxHeight >= 720) {
+            media = firstJsonValue(html, hdKeys);
+            quality = "HD";
+        }
+        if (media == null) {
+            media = firstJsonValue(html, sdKeys);
+            quality = "SD";
+        }
+        if (media == null && maxHeight > 0 && maxHeight < 720) {
+            media = firstJsonValue(html, hdKeys);
+            quality = "HD";
+        }
+        if (media == null) {
+            // Coba og:video sebagai jalan terakhir.
+            media = metaContent(html, "og:video:secure_url");
+            if (media == null) {
+                media = metaContent(html, "og:video");
+            }
+            quality = "";
+        }
+        if (media == null) {
+            throw new ResolveException(
+                    "Video Facebook tidak ketemu. Kemungkinan video privat "
+                    + "atau wajib login — tanpa login memang tidak bisa "
+                    + "diunduh, dan app ini tidak minta password/cookie.");
+        }
+        Result r = new Result();
+        r.kind = Kind.FACEBOOK;
+        r.mediaUrl = unescapeUrl(media);
+        r.title = metaContent(html, "og:title");
+        r.fileName = safeBase(r.title, "facebook-video") + ".mp4";
+        r.mime = "video/mp4";
+        r.note = "Facebook " + quality;
+        return r;
+    }
+
+    // ---------- X / Twitter ----------
+
+    private static final Pattern X_STATUS =
+            Pattern.compile("/status(?:es)?/(\\d+)");
+
+    private static Result resolveX(String url, int maxHeight)
+            throws IOException {
+        String finalUrl = url;
+        if (hostOf(url).equals("t.co")) {
+            finalUrl = followRedirects(url);
+        }
+        Matcher m = X_STATUS.matcher(finalUrl);
+        if (!m.find()) {
+            throw new ResolveException(
+                    "Link X tidak mengandung ID status video. "
+                    + "Tempel link postingan yang ada videonya.");
+        }
+        String id = m.group(1);
+        String user = "i";
+        Matcher um = Pattern.compile("x\\.com/([^/]+)/status")
+                .matcher(finalUrl);
+        if (um.find()) {
+            user = um.group(1);
+        } else {
+            um = Pattern.compile("twitter\\.com/([^/]+)/status")
+                    .matcher(finalUrl);
+            if (um.find()) {
+                user = um.group(1);
+            }
+        }
+        // Tanpa login: syndication resmi X dulu, lalu API publik
+        // fxtwitter/vxtwitter sebagai cadangan.
+        String[] apis = {
+                "https://cdn.syndication.twimg.com/tweet-result?id=" + id
+                        + "&lang=en&token=" + syndicationToken(id),
+                "https://api.fxtwitter.com/" + user + "/status/" + id,
+                "https://api.vxtwitter.com/" + user + "/status/" + id,
+                "https://api.fxtwitter.com/status/" + id
+        };
+        IOException last = null;
+        for (String api : apis) {
+            try {
+                String json = fetchText(api, UA_DESKTOP, 2 * 1024 * 1024);
+                Result r = parseXJson(json, maxHeight);
+                if (r != null) {
+                    return r;
+                }
+            } catch (IOException e) {
+                last = e;
+            }
+        }
+        throw new ResolveException(
+                "Video X tidak ketemu lewat API publik. Kemungkinan "
+                + "postingan privat / akun terkunci / bukan video — "
+                + "tanpa login memang tidak bisa diunduh."
+                + (last != null ? " (" + last.getMessage() + ")" : ""));
+    }
+
+    // Token syndication: ((id / 1e15) * PI) dalam base36, buang "0"/".".
+    private static String syndicationToken(String id) {
+        double v = (Double.parseDouble(id) / 1e15) * Math.PI;
+        String digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+        StringBuilder sb = new StringBuilder();
+        sb.append((long) v);
+        double frac = v - Math.floor(v);
+        if (frac > 0) {
+            sb.append('.');
+            for (int i = 0; i < 20 && frac > 0; i++) {
+                frac *= 36;
+                int d = (int) frac;
+                sb.append(digits.charAt(d));
+                frac -= d;
+            }
+        }
+        return sb.toString().replace("0", "").replace(".", "");
+    }
+
+    private static Result parseXJson(String json, int maxHeight) {
+        // Kumpulkan semua varian MP4 video.twimg.com + bitrate/ukuran.
+        Pattern p = Pattern.compile(
+                "\"url\"\\s*:\\s*\"(https://video\\.twimg\\.com/[^\"]+\\.mp4[^\"]*)\"");
+        Matcher m = p.matcher(json);
+        List<String[]> variants = new ArrayList<>(); // {url, height}
+        while (m.find()) {
+            String u = unescapeUrl(m.group(1));
+            int h = 0;
+            Matcher hm = Pattern.compile("/(\\d+)x(\\d+)/").matcher(u);
+            if (hm.find()) {
+                h = Math.min(Integer.parseInt(hm.group(1)),
+                        Integer.parseInt(hm.group(2)));
+            }
+            variants.add(new String[]{u, String.valueOf(h)});
+        }
+        if (variants.isEmpty()) {
+            return null;
+        }
+        // Pilih tertinggi yang tidak melebihi maxHeight (kalau ada).
+        String[] best = null;
+        for (String[] v : variants) {
+            int h = Integer.parseInt(v[1]);
+            if (maxHeight > 0 && h > maxHeight) {
+                continue;
+            }
+            if (best == null || h > Integer.parseInt(best[1])) {
+                best = v;
+            }
+        }
+        if (best == null) {
+            best = variants.get(0);
+            for (String[] v : variants) {
+                if (Integer.parseInt(v[1]) < Integer.parseInt(best[1])) {
+                    best = v;
+                }
+            }
+        }
+        Result r = new Result();
+        r.kind = Kind.X;
+        r.mediaUrl = best[0];
+        r.title = jsonString(json, "text");
+        if (r.title != null) {
+            r.title = r.title.replaceAll("https?://\\S+", "").trim();
+        }
+        if (r.title != null && r.title.length() > 80) {
+            r.title = r.title.substring(0, 80);
+        }
+        r.fileName = safeBase(r.title, "x-video") + ".mp4";
+        r.mime = "video/mp4";
+        int h = Integer.parseInt(best[1]);
+        r.note = "X" + (h > 0 ? " " + h + "p" : "");
+        return r;
+    }
+
+    // ---------- halaman web umum ----------
+
+    private static Result resolveWebpage(String url, int maxHeight)
+            throws IOException {
+        // Mungkin URL tanpa ekstensi tapi isinya file: cek header dulu.
+        Result direct = null;
+        try {
+            direct = resolveDirect(url, Kind.DIRECT_FILE);
+        } catch (IOException ignored) {
+        }
+        if (direct != null && direct.mime != null
+                && !direct.mime.startsWith("text/html")
+                && !direct.mime.startsWith("application/xhtml")) {
+            if (direct.mime.contains("mpegurl")
+                    || direct.mediaUrl.toLowerCase(Locale.US)
+                            .contains(".m3u8")) {
+                direct.kind = Kind.HLS;
+            } else if (direct.mime.startsWith("video/")) {
+                direct.kind = Kind.DIRECT_VIDEO;
+            } else if (direct.mime.startsWith("audio/")) {
+                direct.kind = Kind.DIRECT_AUDIO;
+            }
+            return direct;
+        }
+        String html = fetchText(url, UA_DESKTOP, 3 * 1024 * 1024);
+        String title = metaContent(html, "og:title");
+        if (title == null) {
+            Matcher tm = Pattern.compile("(?is)<title[^>]*>(.*?)</title>")
+                    .matcher(html);
+            if (tm.find()) {
+                title = htmlUnescape(tm.group(1).trim());
+            }
+        }
+        String media = metaContent(html, "og:video:secure_url");
+        if (media == null) {
+            media = metaContent(html, "og:video:url");
+        }
+        if (media == null) {
+            media = metaContent(html, "og:video");
+        }
+        if (media == null) {
+            media = metaContent(html, "twitter:player:stream");
+        }
+        if (media == null) {
+            Matcher vm = Pattern.compile(
+                    "(?is)<(?:video|source)[^>]+src\\s*=\\s*[\"']([^\"']+)[\"']")
+                    .matcher(html);
+            if (vm.find()) {
+                media = vm.group(1);
+            }
+        }
+        if (media == null) {
+            // Link .m3u8 / .mp4 tertanam di JSON halaman.
+            Matcher jm = Pattern.compile(
+                    "(https?://[^\"'\\\\ ]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\\\ ]*)?)")
+                    .matcher(html.replace("\\/", "/"));
+            if (jm.find()) {
+                media = jm.group(1);
+            }
+        }
+        if (media == null) {
+            throw new ResolveException(
+                    "Di halaman ini tidak ketemu video atau file yang "
+                    + "bisa diunduh. Kalau videonya dimuat pakai "
+                    + "JavaScript/player khusus, app ini belum bisa "
+                    + "mengambilnya.");
+        }
+        media = resolveRelative(url, htmlUnescape(media.trim()));
+        Result r = new Result();
+        String low = media.toLowerCase(Locale.US);
+        r.kind = low.contains(".m3u8") ? Kind.HLS : Kind.DIRECT_VIDEO;
+        r.mediaUrl = media;
+        r.title = title;
+        String ext = extensionOf(pathOf(media).toLowerCase(Locale.US));
+        r.fileName = safeBase(title, "video")
+                + "." + (ext.isEmpty() || ext.equals("m3u8") ? "mp4" : ext);
+        r.mime = r.kind == Kind.HLS ? "video/mp4" : mimeForExt(ext, "video/mp4");
+        r.note = "dari halaman web";
+        return r;
+    }
+
+    // ---------- file langsung ----------
+
+    private static Result resolveDirect(String url, Kind kind)
+            throws IOException {
+        HttpURLConnection c = openFollowing(url, "HEAD", null);
+        int code = c.getResponseCode();
+        if (code == 405 || code == 403 || code == 501) {
+            c.disconnect();
+            c = openFollowing(url, "GET", "bytes=0-0");
+            code = c.getResponseCode();
+        }
+        try {
+            if (code >= 400) {
+                throw new ResolveException("Server balas HTTP " + code
+                        + " buat link ini.");
+            }
+            Result r = new Result();
+            r.kind = kind;
+            r.mediaUrl = c.getURL().toString();
+            String ct = c.getContentType();
+            r.mime = ct != null ? ct.split(";")[0].trim().toLowerCase(Locale.US)
+                    : null;
+            long len = c.getContentLengthLong();
+            String range = c.getHeaderField("Content-Range");
+            if (range != null && range.contains("/")) {
+                try {
+                    len = Long.parseLong(range.substring(
+                            range.lastIndexOf('/') + 1).trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            r.sizeBytes = len;
+            r.fileName = fileNameFromHeaders(c, r.mediaUrl, r.mime);
+            r.title = r.fileName;
+            return r;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static String fileNameFromHeaders(HttpURLConnection c, String url,
+                                              String mime) {
+        String disp = c.getHeaderField("Content-Disposition");
+        if (disp != null) {
+            Matcher m = Pattern.compile(
+                    "filename\\*?\\s*=\\s*(?:UTF-8''|\")?([^\";]+)",
+                    Pattern.CASE_INSENSITIVE).matcher(disp);
+            if (m.find()) {
+                String name = m.group(1).trim().replace("\"", "");
+                try {
+                    name = URLDecoder.decode(name, "UTF-8");
+                } catch (Exception ignored) {
+                }
+                if (!name.isEmpty()) {
+                    return sanitizeFileName(name);
+                }
+            }
+        }
+        String path = pathOf(url);
+        String last = path.substring(path.lastIndexOf('/') + 1);
+        try {
+            last = URLDecoder.decode(last, "UTF-8");
+        } catch (Exception ignored) {
+        }
+        if (last.isEmpty()) {
+            last = "download";
+        }
+        if (!last.contains(".")) {
+            String ext = extForMime(mime);
+            if (ext != null) {
+                last = last + "." + ext;
+            }
+        }
+        return sanitizeFileName(last);
+    }
+
+    // ---------- HTTP helper ----------
+
+    static HttpURLConnection openFollowing(String url, String method,
+                                           String range) throws IOException {
+        String cur = url;
+        for (int hop = 0; hop <= 5; hop++) {
+            HttpURLConnection c =
+                    (HttpURLConnection) new URL(cur).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod(method);
+            c.setConnectTimeout(20000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", UA_DESKTOP);
+            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9,id;q=0.8");
+            if (range != null) {
+                c.setRequestProperty("Range", range);
+            }
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303
+                    || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new IOException("Redirect tanpa Location");
+                }
+                cur = resolveRelative(cur, loc);
+                continue;
+            }
+            return c;
+        }
+        throw new IOException("Terlalu banyak redirect");
+    }
+
+    private static String followRedirects(String url) throws IOException {
+        HttpURLConnection c = openFollowing(url, "GET", "bytes=0-0");
+        String finalUrl = c.getURL().toString();
+        c.disconnect();
+        return finalUrl;
+    }
+
+    static String fetchText(String url, String ua, int maxBytes)
+            throws IOException {
+        String cur = url;
+        for (int hop = 0; hop <= 5; hop++) {
+            HttpURLConnection c =
+                    (HttpURLConnection) new URL(cur).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(20000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", ua);
+            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9,id;q=0.8");
+            c.setRequestProperty("Accept",
+                    "text/html,application/xhtml+xml,application/json,*/*");
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303
+                    || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new IOException("Redirect tanpa Location");
+                }
+                cur = resolveRelative(cur, loc);
+                continue;
+            }
+            if (code >= 400) {
+                c.disconnect();
+                throw new IOException("HTTP " + code + " dari " + hostOf(cur));
+            }
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    if (out.size() >= maxBytes) {
+                        break;
+                    }
+                }
+                String charset = "UTF-8";
+                String ct = c.getContentType();
+                if (ct != null) {
+                    Matcher cm = Pattern.compile("charset=([\\w-]+)")
+                            .matcher(ct);
+                    if (cm.find()) {
+                        charset = cm.group(1);
+                    }
+                }
+                try {
+                    return out.toString(charset);
+                } catch (Exception e) {
+                    return out.toString("UTF-8");
+                }
+            } finally {
+                c.disconnect();
+            }
+        }
+        throw new IOException("Terlalu banyak redirect");
+    }
+
+    // ---------- parsing helper ----------
+
+    private static String firstJsonValue(String text, String[] keys) {
+        for (String key : keys) {
+            String v = jsonString(text, key);
+            if (v != null && v.startsWith("http")) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    static String jsonString(String text, String key) {
+        Pattern p = Pattern.compile(
+                "\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+        Matcher m = p.matcher(text);
+        if (!m.find()) {
+            return null;
+        }
+        return unescapeJson(m.group(1));
+    }
+
+    private static String metaContent(String html, String property) {
+        Pattern[] patterns = {
+                Pattern.compile("(?is)<meta[^>]+(?:property|name)\\s*=\\s*[\"']"
+                        + Pattern.quote(property)
+                        + "[\"'][^>]+content\\s*=\\s*[\"']([^\"']*)[\"']"),
+                Pattern.compile("(?is)<meta[^>]+content\\s*=\\s*[\"']([^\"']*)[\"']"
+                        + "[^>]+(?:property|name)\\s*=\\s*[\"']"
+                        + Pattern.quote(property) + "[\"']")
+        };
+        for (Pattern p : patterns) {
+            Matcher m = p.matcher(html);
+            if (m.find()) {
+                String v = htmlUnescape(m.group(1).trim());
+                if (!v.isEmpty()) {
+                    return v;
+                }
+            }
+        }
+        return null;
+    }
+
+    static String unescapeJson(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '\\' && i + 1 < s.length()) {
+                char n = s.charAt(++i);
+                switch (n) {
+                    case 'n': sb.append('\n'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 'u':
+                        if (i + 4 < s.length()) {
+                            try {
+                                sb.append((char) Integer.parseInt(
+                                        s.substring(i + 1, i + 5), 16));
+                                i += 4;
+                            } catch (NumberFormatException e) {
+                                sb.append('u');
+                            }
+                        } else {
+                            sb.append('u');
+                        }
+                        break;
+                    default: sb.append(n); break;
+                }
+            } else {
+                sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String unescapeUrl(String s) {
+        return htmlUnescape(unescapeJson(s)).trim();
+    }
+
+    static String htmlUnescape(String s) {
+        if (s == null) {
+            return null;
+        }
+        return s.replace("&amp;", "&").replace("&quot;", "\"")
+                .replace("&#39;", "'").replace("&apos;", "'")
+                .replace("&lt;", "<").replace("&gt;", ">");
+    }
+
+    static String resolveRelative(String base, String rel) {
+        try {
+            return new URL(new URL(base), rel).toString();
+        } catch (Exception e) {
+            return rel;
+        }
+    }
+
+    // ---------- nama file / ekstensi / mime ----------
+
+    static String safeBase(String title, String fallback) {
+        if (title == null || title.trim().isEmpty()) {
+            return fallback;
+        }
+        String s = title.replaceAll("[^a-zA-Z0-9._\\- ]", "_").trim();
+        if (s.length() > 100) {
+            s = s.substring(0, 100).trim();
+        }
+        return s.isEmpty() ? fallback : s;
+    }
+
+    static String sanitizeFileName(String name) {
+        String s = name.replaceAll("[/\\\\:*?\"<>|]", "_").trim();
+        if (s.length() > 150) {
+            int dot = s.lastIndexOf('.');
+            String ext = dot > 0 ? s.substring(dot) : "";
+            s = s.substring(0, 150 - ext.length()) + ext;
+        }
+        return s.isEmpty() ? "download" : s;
+    }
+
+    private static String baseNameFromUrl(String url, String fallback) {
+        String path = pathOf(url);
+        String last = path.substring(path.lastIndexOf('/') + 1);
+        int dot = last.lastIndexOf('.');
+        if (dot > 0) {
+            last = last.substring(0, dot);
+        }
+        return safeBase(last, fallback);
+    }
+
+    static String hostOf(String url) {
+        try {
+            String h = new URL(url).getHost();
+            return h == null ? "" : h.toLowerCase(Locale.US);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    static String pathOf(String url) {
+        try {
+            String p = new URL(url).getPath();
+            return p == null ? "" : p;
+        } catch (Exception e) {
+            return url;
+        }
+    }
+
+    static String extensionOf(String path) {
+        int slash = path.lastIndexOf('/');
+        int dot = path.lastIndexOf('.');
+        if (dot <= slash || dot == path.length() - 1) {
+            return "";
+        }
+        String ext = path.substring(dot + 1).toLowerCase(Locale.US);
+        return ext.length() <= 5 ? ext : "";
+    }
+
+    private static boolean isVideoExt(String ext) {
+        return ext.equals("mp4") || ext.equals("webm") || ext.equals("mkv")
+                || ext.equals("mov") || ext.equals("avi") || ext.equals("3gp")
+                || ext.equals("m4v") || ext.equals("ts");
+    }
+
+    private static boolean isAudioExt(String ext) {
+        return ext.equals("mp3") || ext.equals("m4a") || ext.equals("aac")
+                || ext.equals("ogg") || ext.equals("opus") || ext.equals("wav")
+                || ext.equals("flac");
+    }
+
+    static String mimeForExt(String ext, String fallback) {
+        switch (ext) {
+            case "mp4": case "m4v": return "video/mp4";
+            case "webm": return "video/webm";
+            case "mkv": return "video/x-matroska";
+            case "mov": return "video/quicktime";
+            case "mp3": return "audio/mpeg";
+            case "m4a": return "audio/mp4";
+            case "aac": return "audio/aac";
+            case "ogg": case "opus": return "audio/ogg";
+            case "wav": return "audio/wav";
+            case "flac": return "audio/flac";
+            case "zip": return "application/zip";
+            case "rar": return "application/vnd.rar";
+            case "7z": return "application/x-7z-compressed";
+            case "apk": return "application/vnd.android.package-archive";
+            case "pdf": return "application/pdf";
+            case "jpg": case "jpeg": return "image/jpeg";
+            case "png": return "image/png";
+            case "gif": return "image/gif";
+            case "webp": return "image/webp";
+            default: return fallback;
+        }
+    }
+
+    private static String extForMime(String mime) {
+        if (mime == null) {
+            return null;
+        }
+        switch (mime) {
+            case "video/mp4": return "mp4";
+            case "video/webm": return "webm";
+            case "audio/mpeg": return "mp3";
+            case "audio/mp4": return "m4a";
+            case "application/zip": return "zip";
+            case "application/vnd.rar": case "application/x-rar-compressed":
+                return "rar";
+            case "application/x-7z-compressed": return "7z";
+            case "application/vnd.android.package-archive": return "apk";
+            case "application/pdf": return "pdf";
+            case "image/jpeg": return "jpg";
+            case "image/png": return "png";
+            case "image/gif": return "gif";
+            case "image/webp": return "webp";
+            case "application/octet-stream": return "bin";
+            default: return null;
+        }
+    }
+}
