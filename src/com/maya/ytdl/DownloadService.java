@@ -46,7 +46,7 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-// MayaMadi Downloader (MMD) 1.9 - download jalan di Foreground Service,
+// MayaMadi Downloader (MMD) 1.10 - download jalan di Foreground Service,
 // bukan di
 // Activity. Jadi app diminimalkan / digeser dari recent TIDAK membatalkan
 // download (di v4 onDestroy Activity membatalkan semuanya).
@@ -70,6 +70,10 @@ import java.util.regex.Pattern;
 //   dulu (sendfile beneran), baru dipindah ke Download sekali jalan
 //   buffer 4 MB + progres tahap pindah. Log menampilkan jalur salin
 //   + kecepatan tiap tahap (gabung, pindah).
+// - 1.10: log kosong diperbaiki (scroll log melewati ujung teks);
+//   file sementara + gabungan di filesDir internal murni (cacheDir
+//   di sebagian HP tetap lewat FUSE), salin gabung paralel 4 thread
+//   ke offset masing-masing, tanpa fsync di akhir gabung.
 public class DownloadService extends Service {
 
     public static final String ACTION_START = "com.maya.ytdl.START";
@@ -439,7 +443,6 @@ public class DownloadService extends Service {
             boolean merged = fastMergeToFile(tmpVideo, tmpAudio,
                     tmpMerged);
             if (!merged && !cancelRequested) {
-                log("Muxer cepat gagal, fallback MediaMuxer...");
                 merged = mergeMp4(tmpVideo, tmpAudio, tmpMerged);
             }
             if (merged && !cancelRequested) {
@@ -581,7 +584,7 @@ public class DownloadService extends Service {
     private File downloadOne(final String streamUrl, String prefix,
                              int connections, final int capPct,
                              final int slot) throws Exception {
-        final File tmp = File.createTempFile(prefix, ".bin", getCacheDir());
+        final File tmp = File.createTempFile(prefix, ".bin", tmpDir());
         if (slot == 0 && progressCapPct != capPct) {
             resetProgressAccounting(capPct);
         }
@@ -642,11 +645,11 @@ public class DownloadService extends Service {
         File tmp = null;
         try {
             if (r.kind == SourceResolver.Kind.HLS) {
-                tmp = File.createTempFile("tmp_hls", ".bin", getCacheDir());
+                tmp = File.createTempFile("tmp_hls", ".bin", tmpDir());
                 resetProgressAccounting(100);
                 final long[] hlsStart = {System.currentTimeMillis()};
                 HlsDownloader.Result hr = HlsDownloader.download(
-                        r.mediaUrl, maxHeight, tmp, getCacheDir(),
+                        r.mediaUrl, maxHeight, tmp, tmpDir(),
                         new HlsDownloader.Progress() {
                             @Override
                             public void onProgress(long done, long est,
@@ -737,16 +740,29 @@ public class DownloadService extends Service {
         };
     }
 
-    // File tujuan gabungan: penyimpanan internal app (cacheDir, jalur
-    // file biasa non-FUSE) supaya transferTo benar-benar sendfile.
-    // Kalau ruang internal tidak cukup, pakai folder eksternal app.
+    // Folder file sementara: filesDir internal murni
+    // (/data/data/<package>/files). cacheDir di sebagian HP tetap
+    // lewat FUSE/adopted storage dan bikin salin gabung lambat
+    // (3 MB/s di HP Madi, 14 Des), jadi semua tmp + hasil gabungan
+    // ditaruh di sini.
+    private File tmpDir() {
+        File d = new File(getFilesDir(), "tmp");
+        if (!d.exists()) {
+            d.mkdirs();
+        }
+        return d;
+    }
+
+    // File tujuan gabungan: filesDir internal murni supaya salin
+    // paralel benar-benar ke storage internal. Kalau ruang internal
+    // tidak cukup, pakai folder eksternal app.
     private File chooseMergeFile(long neededBytes) {
-        File cache = getCacheDir();
-        long free = cache.getUsableSpace();
+        File internal = tmpDir();
+        long free = internal.getUsableSpace();
         if (free > neededBytes + 64L * 1024 * 1024) {
-            log("Gabung ke file internal app (cache, bebas "
+            log("Jalur gabung: filesDir internal murni (bebas "
                     + formatSize(free) + ")...");
-            return new File(cache, "tmp_merged.mp4");
+            return new File(internal, "tmp_merged.mp4");
         }
         File ext = getExternalFilesDir(null);
         if (ext != null) {
@@ -755,8 +771,8 @@ public class DownloadService extends Service {
             return new File(ext, "tmp_merged.mp4");
         }
         log("Ruang internal kurang (" + formatSize(free)
-                + "), tetap gabung ke cache...");
-        return new File(cache, "tmp_merged.mp4");
+                + "), tetap gabung ke filesDir...");
+        return new File(internal, "tmp_merged.mp4");
     }
 
     // Pindah hasil gabungan ke folder Download sekali jalan, dengan
@@ -861,20 +877,19 @@ public class DownloadService extends Service {
     private boolean fastMergeToFile(File videoFile, File audioFile,
                                     File outFile) {
         try {
-            log("Gabung cepat (muxer sendiri) ke file internal...");
+            log("Jalur gabung: muxer sendiri (salin paralel 4 thread)"
+                    + " ke filesDir...");
             long startMs = System.currentTimeMillis();
-            Mp4Muxer.Result r;
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                r = Mp4Muxer.mux(videoFile, audioFile, fos.getChannel(),
-                        mergeProgress(startMs));
-            }
+            Mp4Muxer.Result r = Mp4Muxer.mux(videoFile, audioFile,
+                    outFile, mergeProgress(startMs));
             logMergeResult(r, startMs);
             if (!outFile.exists() || outFile.length() == 0) {
                 return false;
             }
             return verifyMerged(outFile);
         } catch (Exception e) {
-            log("Gabung cepat gagal (" + e.getMessage() + ")");
+            log("Gabung cepat gagal (" + e.getClass().getSimpleName()
+                    + ": " + e.getMessage() + "), fallback MediaMuxer...");
             return false;
         }
     }
@@ -885,14 +900,14 @@ public class DownloadService extends Service {
                 "Gabung selesai %.1f dtk (%.0f MB, %.0f MB/s).",
                 secs, r.bytesCopied / 1048576.0,
                 r.bytesCopied / 1048576.0 / Math.max(0.1, secs)));
-        log("Jalur salin gabung: transferTo " + r.transferToCalls
-                + " panggilan, manual " + formatSize(r.manualBytes)
-                + ", fallback potongan kecil "
-                + r.smallTransferFallbacks + "x.");
+        log("Jalur salin gabung: muxer sendiri, " + r.copyThreads
+                + " thread paralel, manual " + formatSize(r.manualBytes)
+                + ", transferTo " + r.transferToCalls + " panggilan.");
     }
 
     private boolean mergeMp4(File videoFile, File audioFile, File outFile) {
         try {
+            log("Jalur gabung: MediaMuxer (fallback, per-sample)...");
             MediaMuxer muxer = new MediaMuxer(outFile.getAbsolutePath(),
                     MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             if (!runMerge(videoFile, audioFile, muxer)) {

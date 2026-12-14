@@ -15,7 +15,8 @@ public final class DownloadState {
     public static volatile String status =
             "Siap. Tempel link YouTube, pilih format, klik DOWNLOAD.";
 
-    private static final StringBuilder logBuf = new StringBuilder();
+    private static final StringBuilder logBuf = new StringBuilder(
+            "MMD v1.10 siap. Log proses tampil di sini.\n");
     private static Listener listener;
 
     private DownloadState() {

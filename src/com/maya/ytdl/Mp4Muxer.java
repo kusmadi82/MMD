@@ -3,6 +3,7 @@ package com.maya.ytdl;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.RandomAccessFile;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -51,6 +52,7 @@ public final class Mp4Muxer {
         public long transferToCalls;
         public long manualBytes;
         public int smallTransferFallbacks;
+        public int copyThreads;
     }
 
     private static final int BLOCK_SECONDS = 30;
@@ -149,6 +151,7 @@ public final class Mp4Muxer {
     // ---------- track sumber ----------
 
     private static final class Track {
+        File file;
         FileChannel ch;
         byte[] moov;            // moov sumber utuh
         Box trak;               // posisi trak di dalam moov
@@ -166,6 +169,7 @@ public final class Mp4Muxer {
     private static Track parseTrack(File file, String wantHandler,
                                     String wantCodec) throws IOException {
         Track t = new Track();
+        t.file = file;
         FileInputStream fis = new FileInputStream(file);
         t.ch = fis.getChannel();
         long fileLen = t.ch.size();
@@ -678,12 +682,12 @@ public final class Mp4Muxer {
     // ---------- mux utama ----------
 
     public static synchronized Result mux(File videoFile, File audioFile,
-                             FileChannel out, Progress progress)
+                             File outFile, Progress progress)
             throws IOException {
         Track video = parseTrack(videoFile, "vide", "avc1");
         Track audio = parseTrack(audioFile, "soun", "mp4a");
         try {
-            return muxTracks(video, audio, out, progress);
+            return muxTracks(video, audio, outFile, progress);
         } finally {
             closeQuietly(video.ch);
             closeQuietly(audio.ch);
@@ -691,7 +695,7 @@ public final class Mp4Muxer {
     }
 
     private static Result muxTracks(Track video, Track audio,
-                                    FileChannel out, Progress progress)
+                                    File outFile, Progress progress)
             throws IOException {
         List<Chunk> chunks = planChunks(video, audio);
         List<Chunk> videoChunks = new ArrayList<>();
@@ -758,41 +762,49 @@ public final class Mp4Muxer {
         }
         co64EntryPositions = null;
 
-        // Tulis ftyp + moov + mdat header, lalu salin sample per run.
-        writeFully(out, ByteBuffer.wrap(ftyp));
-        writeFully(out, ByteBuffer.wrap(moov));
-        ByteBuffer mdatHdr = ByteBuffer.allocate(mdatHeader);
-        if (mdat64) {
-            mdatHdr.putInt(1);
-            mdatHdr.put("mdat".getBytes(
-                    java.nio.charset.StandardCharsets.ISO_8859_1));
-            mdatHdr.putLong(totalBytes + 16);
-        } else {
-            mdatHdr.putInt((int) (totalBytes + 8));
-            mdatHdr.put("mdat".getBytes(
-                    java.nio.charset.StandardCharsets.ISO_8859_1));
+        // Tulis ftyp + moov + mdat header, lalu salin sample.
+        // v1.10: file hasil di-preallocate (setLength) dan sample
+        // disalin PARALEL 4 thread ke offset masing-masing (tulis
+        // posisional), bukan satu thread transferTo berurutan.
+        // Di HP Madi salin satu thread cuma 3 MB/s; storage HP
+        // modern sanggup jauh di atas itu kalau antreannya dalam.
+        // Tanpa fsync (force) di akhir: file langsung dipindah
+        // tahap berikutnya, durabilitas tidak dibutuhkan di sini
+        // dan fsync file 1 GB bisa makan waktu lama di eMMC/UFS.
+        long fileSize = cursor;
+        RandomAccessFile raf = new RandomAccessFile(outFile, "rw");
+        try {
+            raf.setLength(fileSize);
+            FileChannel out = raf.getChannel();
+            writeFullyAt(out, ByteBuffer.wrap(ftyp), 0);
+            writeFullyAt(out, ByteBuffer.wrap(moov), ftyp.length);
+            ByteBuffer mdatHdr = ByteBuffer.allocate(mdatHeader);
+            if (mdat64) {
+                mdatHdr.putInt(1);
+                mdatHdr.put("mdat".getBytes(
+                        java.nio.charset.StandardCharsets.ISO_8859_1));
+                mdatHdr.putLong(totalBytes + 16);
+            } else {
+                mdatHdr.putInt((int) (totalBytes + 8));
+                mdatHdr.put("mdat".getBytes(
+                        java.nio.charset.StandardCharsets.ISO_8859_1));
+            }
+            mdatHdr.flip();
+            writeFullyAt(out, mdatHdr, (long) ftyp.length + moov.length);
+        } finally {
+            raf.close();
         }
-        mdatHdr.flip();
-        writeFully(out, mdatHdr);
 
-        long copied = 0;
         CopyStats stats = new CopyStats();
-        for (Chunk c : chunks) {
-            if (progress != null && progress.isCancelled()) {
-                throw new MuxException("dibatalkan");
-            }
-            copied += copyChunk(c, out, stats);
-            if (progress != null) {
-                progress.onProgress(copied, totalBytes);
-            }
-        }
-        out.force(false);
+        long copied = copyChunksParallel(chunks, outFile, totalBytes,
+                progress, stats);
 
         Result r = new Result();
         r.bytesCopied = copied;
         r.transferToCalls = stats.transferToCalls;
         r.manualBytes = stats.manualBytes;
         r.smallTransferFallbacks = stats.smallTransferFallbacks;
+        r.copyThreads = stats.threads;
         r.videoSamples = video.sampleSizes.length;
         r.audioSamples = audio.sampleSizes.length;
         r.chunks = chunks.size();
@@ -817,17 +829,114 @@ public final class Mp4Muxer {
         long transferToCalls;
         long manualBytes;
         int smallTransferFallbacks;
+        int threads;
     }
 
-    // Salin sample satu chunk; sample yang kontigu di sumber digabung
-    // jadi satu transferTo (sendfile), jadi panggilan salinnya sedikit.
-    // v1.9: kalau transferTo balik potongan kecil berulang (target
-    // FUSE/MediaStore menolak sendfile utuh, kejadian di HP Madi:
-    // gabung cuma 1 MB/s), sisa run langsung disalin manual buffer
-    // 4 MB, tidak diteruskan potongan kecilnya.
-    private static long copyChunk(Chunk c, FileChannel out,
-                                  CopyStats stats) throws IOException {
+    private static final int COPY_THREADS = 4;
+
+    // Salin semua chunk paralel: tiap thread ambil chunk berikutnya
+    // dari antrean bersama, buka channel sumber + tujuan sendiri,
+    // tulis posisional ke outOffset chunk-nya. Progres dilaporkan
+    // dari total byte yang sudah tertulis (atomik).
+    private static long copyChunksParallel(final List<Chunk> chunks,
+            final File outFile, final long totalBytes,
+            final Progress progress, final CopyStats stats)
+            throws IOException {
+        final java.util.concurrent.atomic.AtomicInteger next =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicLong copied =
+                new java.util.concurrent.atomic.AtomicLong(0);
+        final java.util.concurrent.atomic.AtomicReference<IOException> err =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        int threads = Math.min(COPY_THREADS, Math.max(1, chunks.size()));
+        stats.threads = threads;
+        Thread[] pool = new Thread[threads];
+        for (int i = 0; i < threads; i++) {
+            pool[i] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    RandomAccessFile raf = null;
+                    try {
+                        raf = new RandomAccessFile(outFile, "rw");
+                        FileChannel out = raf.getChannel();
+                        ByteBuffer buf = ByteBuffer.allocateDirect(
+                                4 * 1024 * 1024);
+                        int idx;
+                        while (err.get() == null
+                                && (idx = next.getAndIncrement())
+                                        < chunks.size()) {
+                            if (progress != null
+                                    && progress.isCancelled()) {
+                                err.compareAndSet(null,
+                                        new MuxException("dibatalkan"));
+                                break;
+                            }
+                            Chunk c = chunks.get(idx);
+                            FileInputStream in = sourceStream(c.track);
+                            long n = copyChunkPositional(c,
+                                    in.getChannel(), out, buf,
+                                    copied, totalBytes, progress);
+                            synchronized (stats) {
+                                stats.manualBytes += n;
+                            }
+                        }
+                    } catch (IOException e) {
+                        err.compareAndSet(null, e);
+                    } finally {
+                        closeQuietly(raf);
+                        closeStreams();
+                    }
+                }
+
+                // Stream sumber per thread, di-cache per file.
+                private final java.util.Map<File, FileInputStream> streams =
+                        new java.util.HashMap<>();
+
+                private FileInputStream sourceStream(Track t)
+                        throws IOException {
+                    FileInputStream in = streams.get(t.file);
+                    if (in == null) {
+                        in = new FileInputStream(t.file);
+                        streams.put(t.file, in);
+                    }
+                    return in;
+                }
+
+                private void closeStreams() {
+                    for (FileInputStream in : streams.values()) {
+                        try {
+                            in.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            });
+            pool[i].start();
+        }
+        for (Thread t : pool) {
+            try {
+                t.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new MuxException("dibatalkan");
+            }
+        }
+        if (err.get() != null) {
+            throw err.get();
+        }
+        return copied.get();
+    }
+
+    // Salin sample satu chunk ke offset tujuannya. Sample yang
+    // kontigu di sumber digabung jadi satu run; run disalin manual
+    // buffer 4 MB baca/tulis posisional (thread-safe, tanpa
+    // mengubah posisi channel bersama).
+    private static long copyChunkPositional(Chunk c, FileChannel src,
+            FileChannel out, ByteBuffer buf,
+            java.util.concurrent.atomic.AtomicLong copiedTotal,
+            long totalBytes, Progress progress) throws IOException {
         Track t = c.track;
+        long outPos = c.outOffset;
         long copied = 0;
         int i = c.firstSample;
         int end = c.firstSample + c.sampleCount;
@@ -842,61 +951,43 @@ public final class Mp4Muxer {
             long pos = runStart;
             long remaining = runEnd - runStart;
             while (remaining > 0) {
-                long n = t.ch.transferTo(pos, remaining, out);
-                stats.transferToCalls++;
-                if (n <= 0) {
-                    // transferTo tidak maju sama sekali: manual.
-                    n = copyManual(t.ch, pos, remaining, out);
-                    stats.manualBytes += n;
-                } else if (n < 256 * 1024 && remaining - n > 1024 * 1024) {
-                    // Sendfile cuma maju sedikit padahal sisa run
-                    // masih besar: jalur lambat, ganti manual.
-                    stats.smallTransferFallbacks++;
-                    pos += n;
-                    remaining -= n;
-                    copied += n;
-                    long m = copyManual(t.ch, pos, remaining, out);
-                    stats.manualBytes += m;
-                    n = m;
+                buf.clear();
+                buf.limit((int) Math.min(buf.capacity(), remaining));
+                int r = src.read(buf, pos);
+                if (r < 0) {
+                    throw new MuxException("EOF saat salin sample");
                 }
-                pos += n;
-                remaining -= n;
-                copied += n;
+                buf.flip();
+                long wp = outPos;
+                while (buf.hasRemaining()) {
+                    wp += out.write(buf, wp);
+                }
+                pos += r;
+                outPos += r;
+                remaining -= r;
+                copied += r;
+                long agg = copiedTotal.addAndGet(r);
+                if (progress != null) {
+                    progress.onProgress(agg, totalBytes);
+                }
             }
         }
         return copied;
     }
 
-    private static final ByteBuffer copyBuf =
-            ByteBuffer.allocateDirect(4 * 1024 * 1024);
-
-    private static long copyManual(FileChannel src, long pos, long remaining,
-                                   FileChannel out) throws IOException {
-        long done = 0;
-        synchronized (copyBuf) {
-            while (remaining > 0) {
-                copyBuf.clear();
-                copyBuf.limit((int) Math.min(copyBuf.capacity(), remaining));
-                int r = src.read(copyBuf, pos);
-                if (r < 0) {
-                    throw new MuxException("EOF saat salin sample");
-                }
-                copyBuf.flip();
-                while (copyBuf.hasRemaining()) {
-                    out.write(copyBuf);
-                }
-                pos += r;
-                remaining -= r;
-                done += r;
-            }
+    private static void writeFullyAt(FileChannel out, ByteBuffer buf,
+                                     long pos) throws IOException {
+        while (buf.hasRemaining()) {
+            pos += out.write(buf, pos);
         }
-        return done;
     }
 
-    private static void writeFully(FileChannel out, ByteBuffer buf)
-            throws IOException {
-        while (buf.hasRemaining()) {
-            out.write(buf);
+    private static void closeQuietly(RandomAccessFile raf) {
+        try {
+            if (raf != null) {
+                raf.close();
+            }
+        } catch (Exception ignored) {
         }
     }
 

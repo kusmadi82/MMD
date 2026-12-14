@@ -12,17 +12,17 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
-import android.text.method.ScrollingMovementMethod;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
-// MayaMadi Downloader (MMD) 1.9 — Activity cuma UI. Download jalan
+// MayaMadi Downloader (MMD) 1.10 — Activity cuma UI. Download jalan
 // di DownloadService (foreground service), jadi app diminimalkan /
 // digeser dari recent tidak membatalkan download lagi. Paste link ->
 // app deteksi otomatis sumbernya (YouTube/FB/X/web/HLS/file): video
@@ -37,6 +37,7 @@ public class MainActivity extends Activity {
     private ProgressBar progressBar;
     private TextView textStatus;
     private TextView textLog;
+    private ScrollView scrollLog;
     private TextView textInfo;
     private TextView labelFormat;
     private final Handler detectHandler = new Handler(Looper.getMainLooper());
@@ -70,7 +71,7 @@ public class MainActivity extends Activity {
         textLog = findViewById(R.id.text_log);
         textInfo = findViewById(R.id.text_info);
         labelFormat = findViewById(R.id.label_format);
-        textLog.setMovementMethod(new ScrollingMovementMethod());
+        scrollLog = findViewById(R.id.scroll_log);
 
         ArrayAdapter<CharSequence> adapter = ArrayAdapter.createFromResource(
                 this, R.array.formats, android.R.layout.simple_spinner_item);
@@ -150,9 +151,16 @@ public class MainActivity extends Activity {
         String log = DownloadState.logText();
         if (!log.equals(textLog.getText().toString())) {
             textLog.setText(log);
-            int n = textLog.getLayout() == null ? 0
-                    : textLog.getLayout().getLineTop(textLog.getLineCount());
-            textLog.scrollTo(0, n);
+            // Auto-scroll ke baris terakhir. v1.9 pakai
+            // textLog.scrollTo(0, getLineTop(lineCount)) = geser
+            // sejauh tinggi SELURUH teks, jadi teksnya lewat dari
+            // area tampil dan kotak log kelihatan kosong.
+            scrollLog.post(new Runnable() {
+                @Override
+                public void run() {
+                    scrollLog.fullScroll(View.FOCUS_DOWN);
+                }
+            });
         }
         btnDownload.setEnabled(!DownloadState.running);
         btnStop.setEnabled(DownloadState.running);

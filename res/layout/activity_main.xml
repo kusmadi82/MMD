@@ -131,17 +131,29 @@
             android:textColor="@color/textMuted"
             android:textSize="14sp" />
 
-        <TextView
-            android:id="@+id/text_log"
+        <!-- v1.10: log di dalam ScrollView. Sebelumnya TextView
+             220dp + scrollTo(0, tinggi teks) menggeser teks MELEWATI
+             ujungnya, jadi kotak log kelihatan kosong hitam padahal
+             lognya ada (laporan Madi 14 Des). -->
+        <ScrollView
+            android:id="@+id/scroll_log"
             android:layout_width="match_parent"
             android:layout_height="220dp"
             android:layout_marginTop="12dp"
             android:background="@color/logBg"
-            android:fontFamily="monospace"
-            android:padding="10dp"
-            android:scrollbars="vertical"
-            android:textColor="@color/logText"
-            android:textSize="12sp" />
+            android:fillViewport="true"
+            android:scrollbars="vertical">
+
+            <TextView
+                android:id="@+id/text_log"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:gravity="top"
+                android:padding="10dp"
+                android:textColor="@color/logText"
+                android:textSize="12sp" />
+        </ScrollView>
 
     </LinearLayout>
 </ScrollView>
