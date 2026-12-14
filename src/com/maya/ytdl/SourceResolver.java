@@ -61,7 +61,7 @@ public final class SourceResolver {
     // sidik jari TLS tidak cocok dengan UA browser (terbukti 14 Des 2026:
     // UA Chrome/Mozilla -> 403, UA app/Dalvik -> 302 ke mirror).
     static final String UA_APP =
-            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.14";
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.15";
 
     private SourceResolver() {
     }
@@ -191,7 +191,7 @@ public final class SourceResolver {
     // UA app polos (buat mengikuti redirect share/fb.watch sampai ID
     // ketemu) -> m.facebook UA app -> UA desktop terakhir. Tiap
     // percobaan dicatat (status, URL akhir, pola ketemu) buat log.
-    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.14";
+    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.15";
 
     private static final class FbPage {
         int status = -1;

@@ -16,8 +16,16 @@ public final class DownloadState {
             "Siap. Tempel link YouTube, pilih format, klik DOWNLOAD.";
 
     private static final StringBuilder logBuf = new StringBuilder(
-            "MMD v1.14 siap. Log proses tampil di sini.\n");
+            "MMD v1.15 siap. Log proses tampil di sini.\n");
     private static Listener listener;
+
+    // v1.15: permintaan clear form dari DownloadService sesudah job
+    // selesai sukses / dihentikan (STOP). Isinya URL job yang barusan
+    // berakhir; MainActivity hanya mengosongkan form kalau kolom Link
+    // masih berisi URL itu (atau sudah kosong), supaya link BARU yang
+    // ditempel pengguna selagi download jalan tidak ikut terhapus.
+    // Gagal/error TIDAK meminta clear — link tetap biar bisa di-retry.
+    private static String formClearUrl;
 
     private DownloadState() {
     }
@@ -58,6 +66,20 @@ public final class DownloadState {
     public static void setRunning(boolean r) {
         running = r;
         notifyListener();
+    }
+
+    public static synchronized void requestFormClear(String url) {
+        formClearUrl = url;
+    }
+
+    // Ambil + kosongkan permintaan clear (sekali pakai). Null kalau
+    // tidak ada permintaan. Dipanggil MainActivity di refreshUi, jadi
+    // clear tetap kejadian walau Activity lagi diminimalkan saat
+    // download selesai / di-STOP dari notifikasi.
+    public static synchronized String consumeFormClear() {
+        String url = formClearUrl;
+        formClearUrl = null;
+        return url;
     }
 
     private static void notifyListener() {

@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.14** (versionCode 14) · Package: `com.maya.ytdl` ·
+Versi: **1.15** (versionCode 15) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -66,6 +66,11 @@ Copyright (C) 2026 Madi & Maya
   terakhir, bukan dari nol.
 - **Progres lengkap** — persen, MB/s, ETA, dan bar progres di UI dan
   notifikasi untuk semua jalur: video, gabung, HLS, dan file biasa.
+- **Form clear otomatis (1.15)** — download selesai sukses atau
+  tombol **STOP** diklik: kolom Link dikosongkan, teks deteksi +
+  pilihan Format + progress bar di-reset. Log dan status hasil
+  ("Selesai! ..." / "Download dihentikan.") tetap tampil. Kalau
+  download gagal, form tidak di-clear supaya link bisa di-retry.
 - Hasil unduhan disimpan ke folder **Download** HP.
 
 ## Cara pakai
@@ -92,13 +97,13 @@ Copyright (C) 2026 Madi & Maya
 
 Tanpa Gradle. Butuh Android SDK build-tools 34, JDK 17, dan jar
 dependensi NewPipeExtractor dkk di folder `../libs` relatif terhadap
-folder ini (lihat `build-v10.py`).
+folder ini (lihat `build-v15.py`).
 
 ```bash
-python3 build-v10.py
+python3 build-v15.py
 ```
 
-Hasilnya `MMD-Android-v1.10.apk` di folder induk, ditandatangani
+Hasilnya `MMD-Android-v1.15.apk` di folder induk, ditandatangani
 debug keystore lokal (`~/.android/debug.keystore`). Ikon launcher
 PNG tidak disertakan di repo ini; sediakan `res/mipmap-*/ic_launcher*.png`
 sendiri sebelum build.

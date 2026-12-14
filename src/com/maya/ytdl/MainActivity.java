@@ -22,12 +22,15 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
-// MayaMadi Downloader (MMD) 1.10 — Activity cuma UI. Download jalan
+// MayaMadi Downloader (MMD) 1.15 — Activity cuma UI. Download jalan
 // di DownloadService (foreground service), jadi app diminimalkan /
 // digeser dari recent tidak membatalkan download lagi. Paste link ->
 // app deteksi otomatis sumbernya (YouTube/FB/X/web/HLS/file): video
 // muncul pilihan kualitas, file langsung tampil nama+ukuran tanpa
 // pilihan kualitas. Progres % + MB/s + ETA tetap di UI + notifikasi.
+// v1.15: download selesai sukses / STOP diklik -> form clear (Link
+// kosong, deteksi + Format + progress reset), log + status hasil
+// tetap tampil. Gagal/error form tidak di-clear biar bisa retry.
 public class MainActivity extends Activity {
 
     private EditText inputUrl;
@@ -43,6 +46,11 @@ public class MainActivity extends Activity {
     private final Handler detectHandler = new Handler(Looper.getMainLooper());
     private Runnable detectRunnable;
     private int detectToken = 0;
+    // Sesudah form di-clear (selesai/STOP) progress bar dipaksa 0,
+    // walau DownloadService masih sempat mengirim update progres
+    // terakhir selagi proses berhenti. Dimatikan lagi saat download
+    // berikutnya dimulai.
+    private boolean progressReset = false;
 
     private final DownloadState.Listener stateListener =
             new DownloadState.Listener() {
@@ -125,6 +133,11 @@ public class MainActivity extends Activity {
                         DownloadService.class);
                 stop.setAction(DownloadService.ACTION_STOP);
                 startService(stop);
+                // v1.15: STOP diklik -> form langsung clear, tidak
+                // nunggu proses download benar-benar berhenti. Log
+                // tetap; status berubah jadi "Download dihentikan."
+                // begitu service selesai membatalkan.
+                clearForm();
             }
         });
     }
@@ -145,9 +158,47 @@ public class MainActivity extends Activity {
     // PENTING: onDestroy TIDAK membatalkan download lagi (itu bug v4).
     // Download milik DownloadService; Activity ditutup pun jalan terus.
 
+    // v1.15: kosongkan form sesudah download selesai sukses / STOP.
+    // Log JANGAN dihapus (bukti hasil tetap tampil) dan status hasil
+    // tidak disentuh — status tetap "Selesai! ..." / "Download
+    // dihentikan." sampai link baru ditempel.
+    private void clearForm() {
+        // Batalkan deteksi yang masih antre / probe yang masih jalan,
+        // biar hasil deteksi link lama tidak muncul lagi sesudah clear.
+        detectToken++;
+        if (detectRunnable != null) {
+            detectHandler.removeCallbacks(detectRunnable);
+            detectRunnable = null;
+        }
+        progressReset = true;
+        if (inputUrl.getText().length() > 0) {
+            // Memicu TextWatcher -> scheduleDetect("") -> teks deteksi
+            // sembunyi + pilihan Format tampil lagi.
+            inputUrl.setText("");
+        }
+        textInfo.setText("");
+        textInfo.setVisibility(View.GONE);
+        spinnerFormat.setSelection(0);
+        setFormatVisible(true);
+        progressBar.setProgress(0);
+    }
+
     private void refreshUi() {
+        // Permintaan clear dari DownloadService (sukses / dihentikan,
+        // termasuk STOP dari notifikasi selagi app diminimalkan).
+        // Hanya clear kalau kolom Link masih berisi URL job yang
+        // barusan berakhir atau sudah kosong — link baru yang
+        // ditempel selagi download jalan jangan ikut terhapus.
+        String clearUrl = DownloadState.consumeFormClear();
+        if (clearUrl != null) {
+            String current = inputUrl.getText().toString().trim();
+            if (current.isEmpty() || current.equals(clearUrl.trim())) {
+                clearForm();
+            }
+        }
         textStatus.setText(DownloadState.status);
-        progressBar.setProgress(DownloadState.progress);
+        progressBar.setProgress(
+                progressReset ? 0 : DownloadState.progress);
         String log = DownloadState.logText();
         if (!log.equals(textLog.getText().toString())) {
             textLog.setText(log);
@@ -282,6 +333,7 @@ public class MainActivity extends Activity {
             requestPermissions(
                     new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
         }
+        progressReset = false;
         Intent start = new Intent(this, DownloadService.class);
         start.setAction(DownloadService.ACTION_START);
         start.putExtra(DownloadService.EXTRA_URL, url);

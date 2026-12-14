@@ -305,14 +305,14 @@ public class DownloadService extends Service {
             success = true;
         } catch (ParallelDownloader.CancelledException ce) {
             cancelled = true;
-            DownloadState.setStatus("Dibatalkan.");
-            log("Dibatalkan.");
+            DownloadState.setStatus("Download dihentikan.");
+            log("Download dihentikan.");
             DownloadState.setProgress(0);
         } catch (final Exception e) {
             if (cancelRequested) {
                 cancelled = true;
-                DownloadState.setStatus("Dibatalkan.");
-                log("Dibatalkan.");
+                DownloadState.setStatus("Download dihentikan.");
+                log("Download dihentikan.");
             } else {
                 // v1.14: status utama ringkas; pesan panjang /
                 // diagnostik hanya masuk kotak log.
@@ -329,6 +329,16 @@ public class DownloadService extends Service {
             DownloadState.setProgress(0);
         } finally {
             deleteQuietly(tmpAudio);
+            // v1.15 (permintaan Madi): sesudah selesai sukses atau
+            // dihentikan (STOP), form di-clear — kolom Link kosong,
+            // deteksi + Format + progress bar reset. Log TIDAK
+            // dihapus dan status hasil ("Selesai! ..." / "Download
+            // dihentikan.") tetap tampil sampai link baru ditempel.
+            // Gagal/error tidak clear, biar link bisa di-retry.
+            if (success || cancelled) {
+                DownloadState.requestFormClear(url);
+                DownloadState.setProgress(0);
+            }
             DownloadState.setRunning(false);
             releaseWakeLock();
             finishNotification(success, cancelled);
