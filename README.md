@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.12** (versionCode 12) · Package: `com.maya.ytdl` ·
+Versi: **1.13** (versionCode 13) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -27,7 +27,15 @@ Copyright (C) 2026 Madi & Maya
   moof/traf/trun dan tabelnya dibangun ulang, jadi jalur gabung
   cepat tidak lagi fallback ke MediaMuxer buat video YouTube.
 - **Facebook** — video publik HD/SD dari link `facebook.com` /
-  `fb.watch`, tanpa login.
+  `fb.watch`, tanpa login. Link `share/v`, `share/r`, reel, watch,
+  `video.php`, dan `/videos/` didukung. Sejak 1.13 jalur FB tidak
+  lagi memakai User-Agent Chrome (facebook.com membalas HTTP 400
+  buat UA Chrome di link reel/share): dicoba berurutan URL asli dan
+  kanonis reel/watch dengan UA app, redirect share diikuti sampai
+  ID video ketemu, lalu `playable_url` / `browser_native_*_url` /
+  `og:video` diparse dari HTML. Log mencatat status HTTP + pola
+  yang ketemu tiap percobaan. Video privat/wajib login tetap tidak
+  bisa — app tidak minta password/cookie.
 - **X (Twitter)** — video dari postingan publik, varian MP4 sesuai
   pilihan kualitas, tanpa login.
 - **Halaman web umum** — dicari videonya otomatis dari `og:video`,

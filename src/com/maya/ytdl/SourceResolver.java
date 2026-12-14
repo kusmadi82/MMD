@@ -52,7 +52,7 @@ public final class SourceResolver {
     // sidik jari TLS tidak cocok dengan UA browser (terbukti 14 Des 2026:
     // UA Chrome/Mozilla -> 403, UA app/Dalvik -> 302 ke mirror).
     static final String UA_APP =
-            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.12";
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.13";
 
     private SourceResolver() {
     }
@@ -172,50 +172,335 @@ public final class SourceResolver {
 
     // ---------- Facebook ----------
 
+    // Temuan 14 Des 2026 (link share/v Madi kena HTTP 400 di v1.12,
+    // direproduksi dari VM): UA Chrome desktop/mobile membuat
+    // facebook.com membalas HTTP 400 (halaman error 1,5-3,6 KB) buat
+    // link reel/share, sedangkan UA app/Dalvik dibalas 200 dan HTML-nya
+    // berisi playable_url (key JS TANPA tanda kutip) + og:video ke CDN
+    // fbcdn. Jadi jalur FB TIDAK boleh mulai dari UA Chrome. Urutan
+    // coba: URL asli UA app -> kanonis reel/watch UA app -> URL asli
+    // UA app polos (buat mengikuti redirect share/fb.watch sampai ID
+    // ketemu) -> m.facebook UA app -> UA desktop terakhir. Tiap
+    // percobaan dicatat (status, URL akhir, pola ketemu) buat log.
+    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.13";
+
+    private static final class FbPage {
+        int status = -1;
+        String finalUrl = "";
+        String body = "";
+        String error = "";
+    }
+
     private static Result resolveFacebook(String url, int maxHeight)
             throws IOException {
-        String html = fetchText(url, UA_DESKTOP, 4 * 1024 * 1024);
-        String media = null;
-        String quality = "";
-        // Urutan: HD dulu kalau diminta >=720, selain itu SD cukup.
-        String[] hdKeys = {"browser_native_hd_url", "playable_url_quality_hd",
-                "hd_src", "hdSrc"};
+        List<String> diag = new ArrayList<>();
+        List<String[]> attempts = new ArrayList<>(); // {url, ua, label}
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        addFbAttempt(attempts, seen, url, UA_APP, "asli/app");
+        String id = extractFbVideoId(url);
+        if (id != null) {
+            addFbAttempt(attempts, seen,
+                    "https://www.facebook.com/reel/" + id + "/",
+                    UA_APP, "reel/app");
+            addFbAttempt(attempts, seen,
+                    "https://www.facebook.com/watch/?v=" + id,
+                    UA_APP, "watch/app");
+        }
+        // Share/fb.watch tanpa ID: UA app polos mengikuti redirect
+        // sampai URL kanonis (reel/videos) kelihatan, lalu ID-nya
+        // dicoba lagi pakai UA app di bawah.
+        addFbAttempt(attempts, seen, url, UA_APP_PLAIN, "asli/app-polos");
+        if (id != null) {
+            addFbAttempt(attempts, seen,
+                    "https://m.facebook.com/reel/" + id + "/",
+                    UA_APP, "m-reel/app");
+        }
+        addFbAttempt(attempts, seen, url, UA_DESKTOP, "asli/desktop");
+
+        String title = null;
+        for (int i = 0; i < attempts.size(); i++) {
+            String[] a = attempts.get(i);
+            FbPage page = fetchFbPage(a[0], a[1]);
+            String found = fbPatternsFound(page.body);
+            diag.add(a[2] + " HTTP " + page.status
+                    + " -> " + shortFbUrl(page.finalUrl)
+                    + " (" + page.body.length() + " char"
+                    + (found.isEmpty() ? ", pola: -" : ", pola: " + found)
+                    + (page.error.isEmpty() ? "" : ", " + page.error)
+                    + ")");
+            if (title == null) {
+                title = fbTitle(page.body);
+            }
+            // ID baru dari redirect share/fb.watch: antrekan kanonisnya.
+            String newId = extractFbVideoId(page.finalUrl);
+            if (newId != null && !newId.equals(id)) {
+                id = newId;
+                List<String[]> extra = new ArrayList<>();
+                addFbAttempt(extra, seen,
+                        "https://www.facebook.com/reel/" + id + "/",
+                        UA_APP, "reel/app");
+                addFbAttempt(extra, seen,
+                        "https://www.facebook.com/watch/?v=" + id,
+                        UA_APP, "watch/app");
+                addFbAttempt(extra, seen,
+                        "https://m.facebook.com/reel/" + id + "/",
+                        UA_APP, "m-reel/app");
+                attempts.addAll(i + 1, extra);
+            }
+            if (page.status < 200 || page.status >= 400
+                    || page.body.isEmpty()) {
+                continue;
+            }
+            String[] media = pickFbMedia(page.body, maxHeight);
+            if (media != null) {
+                Result r = new Result();
+                r.kind = Kind.FACEBOOK;
+                r.mediaUrl = media[0];
+                r.title = title != null ? title : fbTitle(page.body);
+                r.fileName = safeBase(r.title, "facebook-video") + ".mp4";
+                r.mime = "video/mp4";
+                r.note = "Facebook " + media[1] + " via " + media[2]
+                        + " [" + a[2] + " HTTP " + page.status + "]\n"
+                        + "FB percobaan: " + joinDiag(diag);
+                return r;
+            }
+        }
+        throw new ResolveException(
+                "Video Facebook tidak ketemu dari jaringan ini. "
+                + "Kemungkinan video privat / wajib login / dibatasi "
+                + "wilayah — tanpa login memang tidak bisa diunduh, dan "
+                + "app ini tidak minta password/cookie. Kalau videonya "
+                + "publik, coba salin link dari tombol Share di video "
+                + "yang sedang terbuka (reel/videos), bukan dari feed.\n"
+                + "FB percobaan: " + joinDiag(diag));
+    }
+
+    private static void addFbAttempt(List<String[]> attempts,
+                                     java.util.Set<String> seen,
+                                     String url, String ua, String label) {
+        if (seen.add(url + "\n" + ua)) {
+            attempts.add(new String[]{url, ua, label});
+        }
+    }
+
+    private static String joinDiag(List<String> diag) {
+        StringBuilder sb = new StringBuilder();
+        for (String d : diag) {
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(d);
+        }
+        return sb.toString();
+    }
+
+    private static String shortFbUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return "-";
+        }
+        String u = url.replace("https://www.facebook.com", "fb")
+                .replace("https://m.facebook.com", "m.fb")
+                .replace("https://web.facebook.com", "web.fb");
+        int q = u.indexOf('?');
+        // Query watch/?v=ID penting; query tracking lain dibuang.
+        if (q >= 0 && !u.contains("v=")) {
+            u = u.substring(0, q);
+        } else if (u.length() > 90) {
+            u = u.substring(0, 90) + "...";
+        }
+        return u;
+    }
+
+    // ID video dari reel/videos/watch/video.php/posts; null buat
+    // share/v, share/r, fb.watch (ID baru kelihatan sesudah redirect).
+    static String extractFbVideoId(String url) {
+        if (url == null) {
+            return null;
+        }
+        String[] patterns = {
+                "/reel/(\\d+)", "/videos/(?:[^/]+/)?(\\d+)",
+                "[?&]v=(\\d+)", "/video\\.php\\?v=(\\d+)",
+                "/watch/\\?v=(\\d+)"};
+        for (String pat : patterns) {
+            Matcher m = Pattern.compile(pat).matcher(url);
+            if (m.find()) {
+                return m.group(1);
+            }
+        }
+        return null;
+    }
+
+    private static String fbPatternsFound(String body) {
+        if (body == null || body.isEmpty()) {
+            return "";
+        }
+        String[] keys = {"playable_url_quality_hd", "playable_url",
+                "browser_native_hd_url", "browser_native_sd_url",
+                "og:video", "hd_src", "sd_src"};
+        StringBuilder sb = new StringBuilder();
+        for (String k : keys) {
+            if (body.contains(k)) {
+                if (sb.length() > 0) {
+                    sb.append("+");
+                }
+                sb.append(k);
+            }
+        }
+        return sb.toString();
+    }
+
+    // Pilih media: {url, kualitas, pola}. Key FB bisa berformat JSON
+    // ("playable_url":"...") atau JS polos (playable_url:"...").
+    private static String[] pickFbMedia(String body, int maxHeight) {
+        String[] hdKeys = {"browser_native_hd_url",
+                "playable_url_quality_hd", "hd_src", "hdSrc"};
         String[] sdKeys = {"browser_native_sd_url", "playable_url",
                 "sd_src", "sdSrc"};
-        if (maxHeight == 0 || maxHeight >= 720) {
-            media = firstJsonValue(html, hdKeys);
-            quality = "HD";
-        }
-        if (media == null) {
-            media = firstJsonValue(html, sdKeys);
-            quality = "SD";
-        }
-        if (media == null && maxHeight > 0 && maxHeight < 720) {
-            media = firstJsonValue(html, hdKeys);
-            quality = "HD";
-        }
-        if (media == null) {
-            // Coba og:video sebagai jalan terakhir.
-            media = metaContent(html, "og:video:secure_url");
-            if (media == null) {
-                media = metaContent(html, "og:video");
+        boolean wantHd = maxHeight == 0 || maxHeight >= 720;
+        String[][] order = wantHd
+                ? new String[][]{hdKeys, sdKeys}
+                : new String[][]{sdKeys, hdKeys};
+        String[] quals = wantHd
+                ? new String[]{"HD", "SD"} : new String[]{"SD", "HD"};
+        for (int i = 0; i < order.length; i++) {
+            for (String key : order[i]) {
+                String v = fbKeyValue(body, key);
+                if (v != null) {
+                    return new String[]{v, quals[i], key};
+                }
             }
-            quality = "";
         }
-        if (media == null) {
-            throw new ResolveException(
-                    "Video Facebook tidak ketemu. Kemungkinan video privat "
-                    + "atau wajib login — tanpa login memang tidak bisa "
-                    + "diunduh, dan app ini tidak minta password/cookie.");
+        String[] ogKeys = {"og:video:secure_url", "og:video:url",
+                "og:video"};
+        for (String key : ogKeys) {
+            String v = metaContent(body, key);
+            if (v != null && isFbMediaUrl(v)) {
+                return new String[]{unescapeUrl(v), "", key};
+            }
         }
-        Result r = new Result();
-        r.kind = Kind.FACEBOOK;
-        r.mediaUrl = unescapeUrl(media);
-        r.title = metaContent(html, "og:title");
-        r.fileName = safeBase(r.title, "facebook-video") + ".mp4";
-        r.mime = "video/mp4";
-        r.note = "Facebook " + quality;
-        return r;
+        // Jalan terakhir: URL mp4 fbcdn tertanam apa adanya.
+        Matcher m = Pattern.compile(
+                "https:(?:\\\\/\\\\/|//)[^\"'\\\\ ]*fbcdn\\.net[^\"'\\\\ ]*"
+                + "\\.mp4[^\"'\\\\ ]*").matcher(body);
+        if (m.find()) {
+            String v = unescapeUrl(m.group(0).replace("\\/", "/"));
+            if (isFbMediaUrl(v)) {
+                return new String[]{v, "", "fbcdn-mp4"};
+            }
+        }
+        return null;
+    }
+
+    private static boolean isFbMediaUrl(String v) {
+        if (v == null) {
+            return false;
+        }
+        String low = v.toLowerCase(Locale.US);
+        return low.startsWith("http")
+                && (low.contains("fbcdn.net") || low.contains(".mp4"));
+    }
+
+    // Nilai string buat key FB, format JSON maupun JS polos, termasuk
+    // yang ter-escape ganda (\"key\":\"https:\\/\\/...\").
+    private static String fbKeyValue(String body, String key) {
+        Pattern p = Pattern.compile(
+                "\\\\?\"?" + Pattern.quote(key) + "(?![A-Za-z0-9_])"
+                + "\\\\?\"?\\s*[:=]\\s*\\\\?\"((?:[^\"\\\\]|\\\\.)*)\\\\?\"");
+        Matcher m = p.matcher(body);
+        while (m.find()) {
+            String v = unescapeUrl(m.group(1).replace("\\/", "/"));
+            if (isFbMediaUrl(v)) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    private static String fbTitle(String body) {
+        if (body == null || body.isEmpty()) {
+            return null;
+        }
+        String t = metaContent(body, "og:title");
+        if (t == null) {
+            Matcher tm = Pattern.compile("(?is)<title[^>]*>(.*?)</title>")
+                    .matcher(body);
+            if (tm.find()) {
+                t = htmlUnescape(tm.group(1).trim());
+            }
+        }
+        if (t == null) {
+            return null;
+        }
+        t = t.replaceAll("\\s*[|\\-]\\s*Facebook\\s*$", "").trim();
+        if (t.isEmpty() || t.equalsIgnoreCase("Facebook")
+                || t.equalsIgnoreCase("Error")
+                || t.equalsIgnoreCase("Error Facebook")) {
+            return null;
+        }
+        return t;
+    }
+
+    // Fetch halaman FB: ikuti redirect manual (share/fb.watch),
+    // teruskan cookie sederhana, TIDAK melempar buat status >= 400
+    // supaya percobaan berikutnya + diagnostik tetap jalan.
+    private static FbPage fetchFbPage(String url, String ua) {
+        FbPage page = new FbPage();
+        String cur = url;
+        java.util.Map<String, String> cookies =
+                new java.util.LinkedHashMap<>();
+        try {
+            for (int hop = 0; hop <= 8; hop++) {
+                HttpURLConnection c =
+                        (HttpURLConnection) new URL(cur).openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(20000);
+                c.setReadTimeout(30000);
+                applyBrowserHeaders(c, ua);
+                if (!cookies.isEmpty()) {
+                    c.setRequestProperty("Cookie", cookieHeader(cookies));
+                }
+                int code = c.getResponseCode();
+                page.status = code;
+                page.finalUrl = cur;
+                collectCookies(c, cookies);
+                if (code == 301 || code == 302 || code == 303
+                        || code == 307 || code == 308) {
+                    String loc = c.getHeaderField("Location");
+                    c.disconnect();
+                    if (loc == null || loc.isEmpty()) {
+                        page.error = "redirect tanpa Location";
+                        return page;
+                    }
+                    cur = resolveRelative(cur, loc);
+                    page.finalUrl = cur;
+                    continue;
+                }
+                InputStream in = code >= 400
+                        ? c.getErrorStream() : c.getInputStream();
+                if (in != null) {
+                    try (InputStream bodyIn = in) {
+                        ByteArrayOutputStream out =
+                                new ByteArrayOutputStream();
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = bodyIn.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                            if (out.size() >= 4 * 1024 * 1024) {
+                                break;
+                            }
+                        }
+                        page.body = out.toString("UTF-8");
+                    }
+                }
+                c.disconnect();
+                return page;
+            }
+            page.error = "terlalu banyak redirect";
+        } catch (IOException e) {
+            page.error = e.getClass().getSimpleName() + ": "
+                    + String.valueOf(e.getMessage());
+        }
+        return page;
     }
 
     // ---------- X / Twitter ----------
