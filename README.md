@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.10** (versionCode 10) · Package: `com.maya.ytdl` ·
+Versi: **1.11** (versionCode 11) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -21,7 +21,11 @@ Copyright (C) 2026 Madi & Maya
   dengan progres tahap pindah. Di 1.10 file sementara + gabungan
   di filesDir internal murni, salin gabung paralel 4 thread, dan
   kotak log diperbaiki (sebelumnya log tergeser melewati ujung
-  teks sehingga kelihatan kosong).
+  teks sehingga kelihatan kosong). Di 1.11 muxer sendiri mendukung
+  fragmented MP4 (fMP4/DASH, format stream adaptif YouTube yang
+  tabel sample moov-nya kosong): sample dibaca dari fragmen
+  moof/traf/trun dan tabelnya dibangun ulang, jadi jalur gabung
+  cepat tidak lagi fallback ke MediaMuxer buat video YouTube.
 - **Facebook** — video publik HD/SD dari link `facebook.com` /
   `fb.watch`, tanpa login.
 - **X (Twitter)** — video dari postingan publik, varian MP4 sesuai

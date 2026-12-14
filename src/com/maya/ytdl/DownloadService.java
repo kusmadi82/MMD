@@ -900,6 +900,11 @@ public class DownloadService extends Service {
                 "Gabung selesai %.1f dtk (%.0f MB, %.0f MB/s).",
                 secs, r.bytesCopied / 1048576.0,
                 r.bytesCopied / 1048576.0 / Math.max(0.1, secs)));
+        if (r.videoFragmented || r.audioFragmented) {
+            log("Sumber fragmented MP4 (DASH): video="
+                    + r.videoFragmented + ", audio=" + r.audioFragmented
+                    + " — tabel sample dibangun dari fragmen moof/trun.");
+        }
         log("Jalur salin gabung: muxer sendiri, " + r.copyThreads
                 + " thread paralel, manual " + formatSize(r.manualBytes)
                 + ", transferTo " + r.transferToCalls + " panggilan.");

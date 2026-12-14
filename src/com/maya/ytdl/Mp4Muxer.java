@@ -53,6 +53,9 @@ public final class Mp4Muxer {
         public long manualBytes;
         public int smallTransferFallbacks;
         public int copyThreads;
+        // v1.11: sumber fragmented MP4 (googlevideo DASH)?
+        public boolean videoFragmented;
+        public boolean audioFragmented;
     }
 
     private static final int BLOCK_SECONDS = 30;
@@ -154,6 +157,7 @@ public final class Mp4Muxer {
         File file;
         FileChannel ch;
         byte[] moov;            // moov sumber utuh
+        int moovHeader;
         Box trak;               // posisi trak di dalam moov
         Box mvhd;               // posisi mvhd di dalam moov
         long movieTimescale;
@@ -164,6 +168,15 @@ public final class Mp4Muxer {
         long[] sampleOffsets;   // offset absolut di file sumber
         long[] decodeTimes;     // satuan timescale track
         long totalBytes;
+        // v1.11 fragmented MP4 (fMP4/DASH googlevideo): tabel sample
+        // di moov kosong (stsz sample_count=0), sample sebenarnya ada
+        // di moof/traf/trun. Field di bawah diisi parseFragments().
+        long trackId;
+        String handler;
+        boolean fragmented;
+        long[] sampleDurations; // satuan timescale track
+        long[] ctoOffsets;      // composition offset, null kalau semua 0
+        boolean[] syncSamples;  // null kalau semua sync
     }
 
     private static Track parseTrack(File file, String wantHandler,
@@ -208,6 +221,7 @@ public final class Mp4Muxer {
         if (moovBox.size > 64 * 1024 * 1024) {
             throw new MuxException("moov kegedean: " + moovBox.size);
         }
+        t.moovHeader = moovBox.header;
         t.moov = new byte[moovBox.size];
         readFullyAt(t.ch, ByteBuffer.wrap(t.moov), moovBox.start);
 
@@ -245,6 +259,7 @@ public final class Mp4Muxer {
             if (handler.equals(wantHandler)) {
                 chosen = c;
                 chosenMdia = mdia;
+                t.handler = handler;
                 break;
             }
         }
@@ -252,6 +267,14 @@ public final class Mp4Muxer {
             throw new MuxException("track " + wantHandler + " tidak ada");
         }
         t.trak = chosen;
+        // track_ID dari tkhd (buat mencocokkan traf di file fragmented).
+        Box tkhdBox = find(children(t.moov, chosen.contentStart(),
+                chosen.end()), "tkhd");
+        if (tkhdBox != null) {
+            int tc = tkhdBox.contentStart();
+            int tkVersion = t.moov[tc] & 0xFF;
+            t.trackId = u32(t.moov, tc + (tkVersion == 1 ? 20 : 12));
+        }
 
         List<Box> mdiaChildren = children(t.moov,
                 chosenMdia.contentStart(), chosenMdia.end());
@@ -283,11 +306,12 @@ public final class Mp4Muxer {
         Box stts = find(st, "stts");
         Box stsc = find(st, "stsc");
         Box stsz = find(st, "stsz");
+        Box stz2 = find(st, "stz2");
         Box stco = find(st, "stco");
         Box co64 = find(st, "co64");
-        if (stsd == null || stts == null || stsc == null || stsz == null
-                || (stco == null && co64 == null)) {
-            throw new MuxException("tabel sample tidak lengkap");
+        if (stsd == null) {
+            throw new MuxException("stsd tidak ada di track "
+                    + wantHandler + " " + file.getName());
         }
         // stsd: version/flags(4) entry_count(4) lalu entry pertama.
         long entryCount = u32(t.moov, stsd.contentStart() + 4);
@@ -301,21 +325,66 @@ public final class Mp4Muxer {
         }
 
         // stsz: version/flags(4) sample_size(4) sample_count(4) [sizes...]
-        long uniformSize = u32(t.moov, stsz.contentStart() + 4);
-        long sampleCount = u32(t.moov, stsz.contentStart() + 8);
-        if (sampleCount <= 0 || sampleCount > 20_000_000) {
-            throw new MuxException("sample_count aneh: " + sampleCount);
+        // stz2: version/flags(4) reserved(3) field_size(1) sample_count(4)
+        //       [sizes terkemas 4/8/16 bit]
+        // File fragmented (googlevideo DASH): stsz sample_count=0 dan
+        // tabel lain kosong; sample ada di moof/traf/trun.
+        long sampleCount = -1;
+        if (stsz != null) {
+            sampleCount = u32(t.moov, stsz.contentStart() + 8);
+        } else if (stz2 != null) {
+            sampleCount = u32(t.moov, stz2.contentStart() + 8);
+        }
+        if (sampleCount == 0 || (stsz == null && stz2 == null)) {
+            parseFragments(t, fileLen);
+            return t;
+        }
+        if (stts == null || stsc == null || (stco == null && co64 == null)) {
+            throw new MuxException("tabel sample tidak lengkap di track "
+                    + wantHandler + " " + file.getName());
+        }
+        if (sampleCount < 0 || sampleCount > 20_000_000) {
+            throw new MuxException("sample_count aneh: " + sampleCount
+                    + " di track " + wantHandler + " " + file.getName());
         }
         int n = (int) sampleCount;
         t.sampleSizes = new int[n];
-        for (int i = 0; i < n; i++) {
-            long s = uniformSize != 0 ? uniformSize
-                    : u32(t.moov, stsz.contentStart() + 12 + i * 4);
-            if (s <= 0 || s > 64 * 1024 * 1024) {
-                throw new MuxException("ukuran sample aneh: " + s);
+        if (stsz != null) {
+            long uniformSize = u32(t.moov, stsz.contentStart() + 4);
+            for (int i = 0; i < n; i++) {
+                long sz = uniformSize != 0 ? uniformSize
+                        : u32(t.moov, stsz.contentStart() + 12 + i * 4);
+                if (sz <= 0 || sz > 64 * 1024 * 1024) {
+                    throw new MuxException("ukuran sample aneh: " + sz
+                            + " di track " + wantHandler);
+                }
+                t.sampleSizes[i] = (int) sz;
+                t.totalBytes += sz;
             }
-            t.sampleSizes[i] = (int) s;
-            t.totalBytes += s;
+        } else {
+            int fieldSize = t.moov[stz2.contentStart() + 7] & 0xFF;
+            int base = stz2.contentStart() + 12;
+            for (int i = 0; i < n; i++) {
+                long sz;
+                if (fieldSize == 4) {
+                    int b = t.moov[base + i / 2] & 0xFF;
+                    sz = (i % 2 == 0) ? (b >>> 4) : (b & 0xF);
+                } else if (fieldSize == 8) {
+                    sz = t.moov[base + i] & 0xFF;
+                } else if (fieldSize == 16) {
+                    sz = ((t.moov[base + i * 2] & 0xFF) << 8)
+                            | (t.moov[base + i * 2 + 1] & 0xFF);
+                } else {
+                    throw new MuxException("stz2 field_size aneh: "
+                            + fieldSize + " di track " + wantHandler);
+                }
+                if (sz <= 0 || sz > 64 * 1024 * 1024) {
+                    throw new MuxException("ukuran sample stz2 aneh: " + sz
+                            + " di track " + wantHandler);
+                }
+                t.sampleSizes[i] = (int) sz;
+                t.totalBytes += sz;
+            }
         }
 
         // Offset tiap sample dari stsc + stco/co64.
@@ -391,6 +460,275 @@ public final class Mp4Muxer {
             t.duration = time;
         }
         return t;
+    }
+
+    // ---------- fragmented MP4 (fMP4 / DASH googlevideo) ----------
+    //
+    // Stream adaptif YouTube (itag 137/140 dst) adalah fragmented MP4:
+    // moov cuma berisi stsd + tabel kosong (stsz sample_count=0,
+    // stco/stts kosong) + mvex/trex, sedangkan sample sebenarnya
+    // tersebar di rangkaian moof (mfhd + traf: tfhd/tfdt/trun) + mdat.
+    // Di sini semua fragmen dibaca dan tabel sample dibangun ulang
+    // (ukuran, offset absolut, decode time, durasi, cto, sync),
+    // lalu writeStbl() mensintesis stts/ctts/stss/stsz dari data itu
+    // supaya hasil gabungan MP4 biasa (bukan fragmented lagi).
+
+    private static void parseFragments(Track t, long fileLen)
+            throws IOException {
+        t.fragmented = true;
+        // Default dari mvex/trex buat track ini.
+        long trexDuration = 0;
+        long trexSize = 0;
+        long trexFlags = 0;
+        List<Box> moovChildren = children(t.moov,
+                t.moovHeader, t.moov.length);
+        Box mvex = find(moovChildren, "mvex");
+        if (mvex != null) {
+            for (Box c : children(t.moov, mvex.contentStart(), mvex.end())) {
+                if (!c.type.equals("trex")) {
+                    continue;
+                }
+                int p = c.contentStart() + 4; // lewati version/flags
+                long id = u32(t.moov, p);
+                if (id == t.trackId) {
+                    trexDuration = u32(t.moov, p + 8);
+                    trexSize = u32(t.moov, p + 12);
+                    trexFlags = u32(t.moov, p + 16);
+                }
+            }
+        }
+
+        List<Integer> sizes = new ArrayList<>();
+        List<Long> offsets = new ArrayList<>();
+        List<Long> decodeTimes = new ArrayList<>();
+        List<Long> durations = new ArrayList<>();
+        List<Long> ctos = new ArrayList<>();
+        List<Boolean> syncs = new ArrayList<>();
+        boolean anyCto = false;
+        boolean anyNonSync = false;
+
+        long pos = 0;
+        long prevTrafDataEnd = -1;
+        ByteBuffer hdr = ByteBuffer.allocate(16);
+        while (pos + 8 <= fileLen) {
+            hdr.clear();
+            hdr.limit(8);
+            readFullyAt(t.ch, hdr, pos);
+            long size = hdr.getInt(0) & 0xFFFFFFFFL;
+            String type = typeAt(hdr.array(), 4);
+            int header = 8;
+            if (size == 1) {
+                hdr.clear();
+                hdr.limit(16);
+                readFullyAt(t.ch, hdr, pos);
+                size = hdr.getLong(8);
+                header = 16;
+            } else if (size == 0) {
+                size = fileLen - pos;
+            }
+            if (size < header || pos + size > fileLen) {
+                throw new MuxException("box top-level rusak: " + type
+                        + " di track " + t.handler + " "
+                        + t.file.getName());
+            }
+            if (type.equals("moof")) {
+                if (size > 64 * 1024 * 1024) {
+                    throw new MuxException("moof kegedean: " + size);
+                }
+                byte[] moof = new byte[(int) size];
+                readFullyAt(t.ch, ByteBuffer.wrap(moof), pos);
+                prevTrafDataEnd = parseMoof(t, moof, pos, header,
+                        trexDuration, trexSize, trexFlags,
+                        prevTrafDataEnd, sizes, offsets, decodeTimes,
+                        durations, ctos, syncs);
+            }
+            pos += size;
+        }
+        int n = sizes.size();
+        if (n == 0) {
+            throw new MuxException("tidak ada sample fragmen (moof/trun) "
+                    + "di track " + t.handler + " " + t.file.getName());
+        }
+        if (n > 20_000_000) {
+            throw new MuxException("sample fragmen kebanyakan: " + n
+                    + " di track " + t.handler);
+        }
+        t.sampleSizes = new int[n];
+        t.sampleOffsets = new long[n];
+        t.decodeTimes = new long[n];
+        t.sampleDurations = new long[n];
+        long[] ctoArr = new long[n];
+        boolean[] syncArr = new boolean[n];
+        long endTime = 0;
+        for (int i = 0; i < n; i++) {
+            t.sampleSizes[i] = sizes.get(i);
+            t.sampleOffsets[i] = offsets.get(i);
+            t.decodeTimes[i] = decodeTimes.get(i);
+            t.sampleDurations[i] = durations.get(i);
+            ctoArr[i] = ctos.get(i);
+            syncArr[i] = syncs.get(i);
+            if (ctoArr[i] != 0) {
+                anyCto = true;
+            }
+            if (!syncArr[i]) {
+                anyNonSync = true;
+            }
+            t.totalBytes += t.sampleSizes[i];
+            endTime = Math.max(endTime,
+                    t.decodeTimes[i] + t.sampleDurations[i]);
+            if (t.sampleOffsets[i] < 0
+                    || t.sampleOffsets[i] + t.sampleSizes[i] > fileLen) {
+                throw new MuxException("sample fragmen di luar file: " + i
+                        + " di track " + t.handler);
+            }
+        }
+        t.ctoOffsets = anyCto ? ctoArr : null;
+        t.syncSamples = anyNonSync ? syncArr : null;
+        if (t.duration <= 0 || endTime > t.duration) {
+            t.duration = endTime;
+        }
+    }
+
+    // Parse satu moof; kembalikan akhir data traf terakhir (buat
+    // base offset implisit fragmen berikutnya).
+    private static long parseMoof(Track t, byte[] moof, long moofPos,
+            int moofHeader, long trexDuration, long trexSize,
+            long trexFlags, long prevTrafDataEnd,
+            List<Integer> sizes, List<Long> offsets,
+            List<Long> decodeTimes, List<Long> durations,
+            List<Long> ctos, List<Boolean> syncs) throws MuxException {
+        long dataEnd = prevTrafDataEnd;
+        for (Box traf : children(moof, moofHeader, moof.length)) {
+            if (!traf.type.equals("traf")) {
+                continue;
+            }
+            List<Box> kids = children(moof, traf.contentStart(), traf.end());
+            Box tfhd = find(kids, "tfhd");
+            if (tfhd == null) {
+                continue;
+            }
+            int p = tfhd.contentStart();
+            int tfhdFlags = (int) u32(moof, p) & 0xFFFFFF;
+            p += 4;
+            long trackId = u32(moof, p);
+            p += 4;
+            if (trackId != t.trackId) {
+                continue;
+            }
+            long baseOffset = -1;
+            long defDuration = trexDuration;
+            long defSize = trexSize;
+            long defFlags = trexFlags;
+            if ((tfhdFlags & 0x000001) != 0) { // base-data-offset
+                baseOffset = u64(moof, p);
+                p += 8;
+            }
+            if ((tfhdFlags & 0x000002) != 0) { // sample-description-index
+                p += 4;
+            }
+            if ((tfhdFlags & 0x000008) != 0) { // default-sample-duration
+                defDuration = u32(moof, p);
+                p += 4;
+            }
+            if ((tfhdFlags & 0x000010) != 0) { // default-sample-size
+                defSize = u32(moof, p);
+                p += 4;
+            }
+            if ((tfhdFlags & 0x000020) != 0) { // default-sample-flags
+                defFlags = u32(moof, p);
+                p += 4;
+            }
+            boolean defaultBaseIsMoof = (tfhdFlags & 0x020000) != 0;
+            if (baseOffset < 0) {
+                baseOffset = defaultBaseIsMoof ? moofPos
+                        : (dataEnd >= 0 ? dataEnd : moofPos);
+            }
+            long decodeTime = decodeTimes.isEmpty() ? 0
+                    : decodeTimes.get(decodeTimes.size() - 1)
+                            + durations.get(durations.size() - 1);
+            Box tfdt = find(kids, "tfdt");
+            if (tfdt != null) {
+                int tp = tfdt.contentStart();
+                int tfdtVersion = moof[tp] & 0xFF;
+                decodeTime = tfdtVersion == 1
+                        ? u64(moof, tp + 4) : u32(moof, tp + 4);
+            }
+            long cursor = -1; // posisi data sample berikutnya
+            for (Box trun : kids) {
+                if (!trun.type.equals("trun")) {
+                    continue;
+                }
+                int tp = trun.contentStart();
+                int trunVersion = moof[tp] & 0xFF;
+                int trunFlags = (int) u32(moof, tp) & 0xFFFFFF;
+                tp += 4;
+                long sampleCount = u32(moof, tp);
+                tp += 4;
+                long dataOffset = -1;
+                long firstFlags = -1;
+                if ((trunFlags & 0x000001) != 0) {
+                    dataOffset = i32(moof, tp);
+                    tp += 4;
+                }
+                if ((trunFlags & 0x000004) != 0) {
+                    firstFlags = u32(moof, tp);
+                    tp += 4;
+                }
+                boolean hasDuration = (trunFlags & 0x000100) != 0;
+                boolean hasSize = (trunFlags & 0x000200) != 0;
+                boolean hasFlags = (trunFlags & 0x000400) != 0;
+                boolean hasCto = (trunFlags & 0x000800) != 0;
+                if (cursor < 0) {
+                    cursor = dataOffset >= 0
+                            ? baseOffset + dataOffset : baseOffset;
+                } else if (dataOffset >= 0) {
+                    cursor = baseOffset + dataOffset;
+                }
+                for (long i = 0; i < sampleCount; i++) {
+                    long dur = defDuration;
+                    long sz = defSize;
+                    long flags = (i == 0 && firstFlags >= 0)
+                            ? firstFlags : defFlags;
+                    long cto = 0;
+                    if (hasDuration) {
+                        dur = u32(moof, tp);
+                        tp += 4;
+                    }
+                    if (hasSize) {
+                        sz = u32(moof, tp);
+                        tp += 4;
+                    }
+                    if (hasFlags) {
+                        flags = u32(moof, tp);
+                        tp += 4;
+                    }
+                    if (hasCto) {
+                        cto = trunVersion == 1 ? i32(moof, tp)
+                                : u32(moof, tp);
+                        tp += 4;
+                    }
+                    if (sz <= 0 || sz > 64 * 1024 * 1024) {
+                        throw new MuxException("ukuran sample fragmen "
+                                + "aneh: " + sz + " di track " + t.handler);
+                    }
+                    if (dur <= 0) {
+                        throw new MuxException("durasi sample fragmen "
+                                + "aneh: " + dur + " di track " + t.handler);
+                    }
+                    sizes.add((int) sz);
+                    offsets.add(cursor);
+                    decodeTimes.add(decodeTime);
+                    durations.add(dur);
+                    ctos.add(cto);
+                    // sample_is_non_sync_sample = bit 16 flag sample.
+                    syncs.add((flags & 0x00010000) == 0);
+                    cursor += sz;
+                    decodeTime += dur;
+                }
+            }
+            dataEnd = cursor >= 0 ? cursor : dataEnd;
+        }
+        return dataEnd;
     }
 
     private static void readFullyAt(FileChannel ch, ByteBuffer buf, long pos)
@@ -576,6 +914,16 @@ public final class Mp4Muxer {
         for (Box c : children(t.moov, mdia.contentStart(), mdia.end())) {
             if (c.type.equals("minf")) {
                 writeMinf(out, t, c, myChunks, patchPositions);
+            } else if (c.type.equals("mdhd") && t.fragmented) {
+                byte[] mdhd = slice(t.moov, c);
+                int content = c.header;
+                int version = mdhd[content] & 0xFF;
+                if (version == 1) {
+                    put64(mdhd, content + 24, t.duration);
+                } else {
+                    put32(mdhd, content + 16, t.duration);
+                }
+                out.write(mdhd);
             } else {
                 out.write(t.moov, c.start, c.size);
             }
@@ -612,10 +960,20 @@ public final class Mp4Muxer {
             } else if (c.type.equals("stco") || c.type.equals("co64")) {
                 writeCo64(out, myChunks, patchPositions);
                 wroteCo64 = true;
+            } else if (t.fragmented && (c.type.equals("stts")
+                    || c.type.equals("ctts") || c.type.equals("stss")
+                    || c.type.equals("stsz") || c.type.equals("stz2")
+                    || c.type.equals("sdtp"))) {
+                // Tabel sumber kosong (fragmented): jangan clone,
+                // sintesis dari data fragmen di bawah.
+                continue;
             } else {
                 // stsd/stts/ctts/stss/stsz/sdtp/... utuh dari sumber.
                 out.write(t.moov, c.start, c.size);
             }
+        }
+        if (t.fragmented) {
+            writeSynthesizedTables(out, t);
         }
         if (!wroteStsc) {
             writeStsc(out, myChunks);
@@ -624,6 +982,96 @@ public final class Mp4Muxer {
             writeCo64(out, myChunks, patchPositions);
         }
         patchPositions.add(new int[]{headerPos, -1, out.size()});
+    }
+
+
+    // Sintesis stts/ctts/stss/stsz dari data fragmen (track fMP4
+    // tabel moov-nya kosong). Entry digabung run-length.
+    private static void writeSynthesizedTables(ByteArrayOutputStream out,
+                                               Track t) throws IOException {
+        int n = t.sampleSizes.length;
+        // stts
+        List<long[]> stts = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            long d = t.sampleDurations[i];
+            if (!stts.isEmpty() && stts.get(stts.size() - 1)[1] == d) {
+                stts.get(stts.size() - 1)[0]++;
+            } else {
+                stts.add(new long[]{1, d});
+            }
+        }
+        ByteBuffer b = ByteBuffer.allocate(8 + 4 + 4 + stts.size() * 8);
+        b.putInt(b.capacity());
+        b.put("stts".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        b.putInt(0);
+        b.putInt(stts.size());
+        for (long[] e : stts) {
+            b.putInt((int) e[0]);
+            b.putInt((int) e[1]);
+        }
+        out.write(b.array());
+        // ctts (versi 1 kalau ada offset negatif, selain itu 0)
+        if (t.ctoOffsets != null) {
+            boolean negative = false;
+            for (long c : t.ctoOffsets) {
+                if (c < 0) {
+                    negative = true;
+                    break;
+                }
+            }
+            List<long[]> ctts = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                long c = t.ctoOffsets[i];
+                if (!ctts.isEmpty() && ctts.get(ctts.size() - 1)[1] == c) {
+                    ctts.get(ctts.size() - 1)[0]++;
+                } else {
+                    ctts.add(new long[]{1, c});
+                }
+            }
+            b = ByteBuffer.allocate(8 + 4 + 4 + ctts.size() * 8);
+            b.putInt(b.capacity());
+            b.put("ctts".getBytes(
+                    java.nio.charset.StandardCharsets.ISO_8859_1));
+            b.putInt(negative ? 0x01000000 : 0);
+            b.putInt(ctts.size());
+            for (long[] e : ctts) {
+                b.putInt((int) e[0]);
+                b.putInt((int) e[1]);
+            }
+            out.write(b.array());
+        }
+        // stss (hanya kalau tidak semua sync)
+        if (t.syncSamples != null) {
+            int syncCount = 0;
+            for (boolean sy : t.syncSamples) {
+                if (sy) {
+                    syncCount++;
+                }
+            }
+            b = ByteBuffer.allocate(8 + 4 + 4 + syncCount * 4);
+            b.putInt(b.capacity());
+            b.put("stss".getBytes(
+                    java.nio.charset.StandardCharsets.ISO_8859_1));
+            b.putInt(0);
+            b.putInt(syncCount);
+            for (int i = 0; i < n; i++) {
+                if (t.syncSamples[i]) {
+                    b.putInt(i + 1);
+                }
+            }
+            out.write(b.array());
+        }
+        // stsz
+        b = ByteBuffer.allocate(8 + 4 + 4 + 4 + n * 4);
+        b.putInt(b.capacity());
+        b.put("stsz".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        b.putInt(0);
+        b.putInt(0); // sample_size tidak seragam
+        b.putInt(n);
+        for (int sz : t.sampleSizes) {
+            b.putInt(sz);
+        }
+        out.write(b.array());
     }
 
     private static void writeStsc(ByteArrayOutputStream out,
@@ -805,6 +1253,8 @@ public final class Mp4Muxer {
         r.manualBytes = stats.manualBytes;
         r.smallTransferFallbacks = stats.smallTransferFallbacks;
         r.copyThreads = stats.threads;
+        r.videoFragmented = video.fragmented;
+        r.audioFragmented = audio.fragmented;
         r.videoSamples = video.sampleSizes.length;
         r.audioSamples = audio.sampleSizes.length;
         r.chunks = chunks.size();
