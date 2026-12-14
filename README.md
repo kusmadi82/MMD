@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.15** (versionCode 15) · Package: `com.maya.ytdl` ·
+Versi: **1.16** (versionCode 16) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -38,6 +38,13 @@ Copyright (C) 2026 Madi & Maya
   bisa — app tidak minta password/cookie. Sejak 1.14 pesan gagal
   di status utama ringkas; daftar percobaan FB yang panjang hanya
   tampil di kotak log, tidak memenuhi layar.
+- **Dailymotion** — sejak 1.16 link `dailymotion.com/video/...`
+  dan `dai.ly/...` dideteksi sendiri; info video diambil dari
+  metadata player publik (tanpa login), stream HLS-nya diunduh
+  lewat jalur HLS yang sama dengan varian sesuai pilihan Format,
+  judul dari metadata jadi nama file. Audio rendition terpisah
+  di master playlist digabung muxer sendiri. Video privat /
+  berpassword / dibatasi wilayah dilaporkan jujur.
 - **X (Twitter)** — video dari postingan publik, varian MP4 sesuai
   pilihan kualitas, tanpa login.
 - **Halaman web umum** — dicari videonya otomatis dari `og:video`,

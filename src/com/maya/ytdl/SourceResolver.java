@@ -21,8 +21,8 @@ import java.util.regex.Pattern;
 public final class SourceResolver {
 
     public enum Kind {
-        YOUTUBE, FACEBOOK, X, HLS, DIRECT_VIDEO, DIRECT_AUDIO,
-        DIRECT_FILE, WEBPAGE
+        YOUTUBE, FACEBOOK, X, DAILYMOTION, HLS, DIRECT_VIDEO,
+        DIRECT_AUDIO, DIRECT_FILE, WEBPAGE
     }
 
     public static final class Result {
@@ -61,7 +61,7 @@ public final class SourceResolver {
     // sidik jari TLS tidak cocok dengan UA browser (terbukti 14 Des 2026:
     // UA Chrome/Mozilla -> 403, UA app/Dalvik -> 302 ke mirror).
     static final String UA_APP =
-            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.15";
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.16";
 
     private SourceResolver() {
     }
@@ -85,6 +85,11 @@ public final class SourceResolver {
                 || host.equals("twitter.com") || host.endsWith(".twitter.com")
                 || host.equals("t.co")) {
             return Kind.X;
+        }
+        if (host.equals("dailymotion.com")
+                || host.endsWith(".dailymotion.com")
+                || host.equals("dai.ly")) {
+            return Kind.DAILYMOTION;
         }
         if (path.endsWith(".m3u8")) {
             return Kind.HLS;
@@ -122,6 +127,7 @@ public final class SourceResolver {
             case YOUTUBE: return "YouTube";
             case FACEBOOK: return "Facebook";
             case X: return "X (Twitter)";
+            case DAILYMOTION: return "Dailymotion";
             case HLS: return "Stream HLS";
             case DIRECT_VIDEO: return "Video langsung";
             case DIRECT_AUDIO: return "Audio langsung";
@@ -141,6 +147,8 @@ public final class SourceResolver {
                 return resolveFacebook(url, maxHeight);
             case X:
                 return resolveX(url, maxHeight);
+            case DAILYMOTION:
+                return resolveDailymotion(url, maxHeight);
             case HLS: {
                 Result r = new Result();
                 r.kind = Kind.HLS;
@@ -165,7 +173,8 @@ public final class SourceResolver {
     public static Result probeDirect(String url) {
         try {
             Kind k = detect(url);
-            if (k == Kind.YOUTUBE || k == Kind.FACEBOOK || k == Kind.X) {
+            if (k == Kind.YOUTUBE || k == Kind.FACEBOOK || k == Kind.X
+                    || k == Kind.DAILYMOTION) {
                 return null;
             }
             Result r = resolveDirect(url, k == Kind.WEBPAGE
@@ -177,6 +186,121 @@ public final class SourceResolver {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    // ---------- Dailymotion ----------
+
+    // Metadata player publik (tanpa login): JSON berisi title +
+    // qualities; tiap kualitas URL m3u8 (biasanya cuma "auto" =
+    // master playlist, pilihan tinggi varian diurus HlsDownloader).
+    // Diverifikasi 14 Des 2026 lawan video xc38rjm: metadata 200
+    // UA mobile/desktop/app. URL manifest bertanda tangan (sec=)
+    // terikat IP peminta metadata — di HP satu IP jadi aman; dari
+    // jaringan yang IP-nya berputar manifest membalas 403 E005.
+    private static Result resolveDailymotion(String url, int maxHeight)
+            throws IOException {
+        String id = dailymotionId(url);
+        if (id == null) {
+            throw new ResolveException(
+                    "Link Dailymotion ini tidak ada ID videonya. "
+                    + "Salin link dari tombol Share di videonya.");
+        }
+        String api = "https://www.dailymotion.com/player/metadata/video/"
+                + id;
+        String json;
+        try {
+            json = fetchText(api, UA_MOBILE, 2 * 1024 * 1024);
+        } catch (IOException e) {
+            throw new ResolveException(
+                    "Info video Dailymotion tidak bisa diambil ("
+                    + e.getMessage() + "). Videonya mungkin privat, "
+                    + "dibatasi wilayah, atau sudah dihapus.");
+        }
+        String err = jsonStringField(json, "message");
+        if (json.contains("\"error\"") && err != null && !err.isEmpty()
+                && !json.contains("\"qualities\"")) {
+            throw new ResolveException(
+                    "Dailymotion menolak video ini: " + err);
+        }
+        if (json.contains("\"private\":true")
+                || json.contains("\"is_password_protected\":true")) {
+            throw new ResolveException(
+                    "Video Dailymotion ini privat / berpassword, "
+                    + "tidak bisa diunduh tanpa login.");
+        }
+        String title = jsonStringField(json, "title");
+        // Kualitas numerik kalau ada: terbaik <= pilihan, kalau semua
+        // di atas pilihan ambil yang terkecil. "auto" = master.
+        String autoUrl = null;
+        String bestUrl = null;
+        int bestH = -1;
+        String smallestUrl = null;
+        int smallestH = Integer.MAX_VALUE;
+        Matcher qm = Pattern.compile(
+                "\"(\\d+|auto)\"\\s*:\\s*\\[\\{[^}]*?\"url\"\\s*:\\s*"
+                + "\"([^\"]+)\"").matcher(json);
+        while (qm.find()) {
+            String key = qm.group(1);
+            String qUrl = unescapeJson(qm.group(2));
+            if (!qUrl.startsWith("http")) {
+                continue;
+            }
+            if (key.equals("auto")) {
+                autoUrl = qUrl;
+                continue;
+            }
+            int h = Integer.parseInt(key);
+            if (h < smallestH) {
+                smallestH = h;
+                smallestUrl = qUrl;
+            }
+            if ((maxHeight <= 0 || h <= maxHeight) && h > bestH) {
+                bestH = h;
+                bestUrl = qUrl;
+            }
+        }
+        String media = bestUrl != null ? bestUrl
+                : autoUrl != null ? autoUrl : smallestUrl;
+        if (media == null) {
+            throw new ResolveException(
+                    "Video Dailymotion ini tidak menyediakan stream "
+                    + "yang bisa diunduh (mungkin dibatasi wilayah / "
+                    + "wajib login).");
+        }
+        Result r = new Result();
+        r.kind = Kind.DAILYMOTION;
+        r.mediaUrl = media;
+        r.title = title;
+        r.fileName = sanitizeFileName(
+                title != null && !title.isEmpty() ? title
+                        : "dailymotion-" + id) + ".mp4";
+        r.mime = "video/mp4";
+        r.note = "Dailymotion via metadata player ("
+                + (bestUrl != null ? "kualitas " + bestH + "p"
+                        : autoUrl != null
+                                ? "master HLS, varian dipilih sesuai Format"
+                                : "kualitas " + smallestH + "p")
+                + ")";
+        return r;
+    }
+
+    private static String dailymotionId(String url) {
+        String host = hostOf(url);
+        String path = pathOf(url);
+        Matcher m;
+        if (host.equals("dai.ly")) {
+            m = Pattern.compile("^/([A-Za-z0-9]+)").matcher(path);
+        } else {
+            m = Pattern.compile("/video/([A-Za-z0-9]+)").matcher(path);
+        }
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String jsonStringField(String json, String field) {
+        Matcher m = Pattern.compile(
+                "\"" + Pattern.quote(field)
+                + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").matcher(json);
+        return m.find() ? unescapeJson(m.group(1)).trim() : null;
     }
 
     // ---------- Facebook ----------
@@ -191,7 +315,7 @@ public final class SourceResolver {
     // UA app polos (buat mengikuti redirect share/fb.watch sampai ID
     // ketemu) -> m.facebook UA app -> UA desktop terakhir. Tiap
     // percobaan dicatat (status, URL akhir, pola ketemu) buat log.
-    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.15";
+    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.16";
 
     private static final class FbPage {
         int status = -1;

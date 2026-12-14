@@ -67,14 +67,23 @@ public final class HlsDownloader {
             throw new IOException("Link .m3u8 ini bukan playlist HLS valid.");
         }
         String note = "";
+        String audioPlaylistUrl = null;
         // Master playlist: pilih varian.
         if (text.contains("#EXT-X-STREAM-INF")) {
-            String variant = pickVariant(text, playlistUrl, maxHeight);
+            String[] variant = pickVariant(text, playlistUrl, maxHeight);
             if (variant == null) {
                 throw new IOException("Tidak ada varian stream di playlist.");
             }
             note = "varian dipilih dari master playlist";
-            playlistUrl = variant;
+            // Audio rendition terpisah (mis. sebagian Dailymotion):
+            // varian video tanpa codec audio + grup AUDIO ber-URI.
+            if (variant[1] != null
+                    && (variant[2] == null
+                            || !variant[2].contains("mp4a"))) {
+                audioPlaylistUrl = audioRenditionUrl(
+                        text, playlistUrl, variant[1]);
+            }
+            playlistUrl = variant[0];
             text = SourceResolver.fetchText(playlistUrl, UA, 4 * 1024 * 1024);
         }
         List<Segment> segments = new ArrayList<>();
@@ -231,8 +240,13 @@ public final class HlsDownloader {
             if (error[0] != null) {
                 throw error[0];
             }
+            // Audio terpisah: video ditulis ke file sementara dulu,
+            // lalu digabung muxer sendiri sesudah audio diunduh.
+            File videoTarget = audioPlaylistUrl != null
+                    ? File.createTempFile("hls_video", ".bin", tmpDir)
+                    : outFile;
             long total = 0;
-            try (FileOutputStream out = new FileOutputStream(outFile)) {
+            try (FileOutputStream out = new FileOutputStream(videoTarget)) {
                 if (initUrl != null) {
                     byte[] init = fetchBytes(initUrl);
                     out.write(init);
@@ -256,6 +270,33 @@ public final class HlsDownloader {
             r.fmp4 = initUrl != null;
             r.segments = segments.size();
             r.bytes = total;
+            if (audioPlaylistUrl != null) {
+                File audioTmp = File.createTempFile(
+                        "hls_audio", ".bin", tmpDir);
+                try {
+                    Result ar = download(audioPlaylistUrl, 0, audioTmp,
+                            tmpDir, progress);
+                    Mp4Muxer.mux(videoTarget, audioTmp, outFile, null);
+                    r.fmp4 = true;
+                    r.bytes = outFile.length();
+                    r.segments += ar.segments;
+                    note = (note.isEmpty() ? "" : note + "; ")
+                            + "audio rendition terpisah digabung";
+                } catch (IOException e) {
+                    if (progress != null && progress.isCancelled()) {
+                        throw e;
+                    }
+                    // Gabung gagal: simpan video apa adanya, jujur di log.
+                    copyFile(videoTarget, outFile);
+                    r.bytes = outFile.length();
+                    note = (note.isEmpty() ? "" : note + "; ")
+                            + "audio terpisah gagal digabung ("
+                            + e.getMessage() + "), video tanpa suara";
+                } finally {
+                    audioTmp.delete();
+                    videoTarget.delete();
+                }
+            }
             r.note = note;
             return r;
         } finally {
@@ -267,13 +308,13 @@ public final class HlsDownloader {
         }
     }
 
-    private static String pickVariant(String master, String baseUrl,
+    private static String[] pickVariant(String master, String baseUrl,
                                       int maxHeight) {
         String[] lines = master.split("\n");
-        String bestUrl = null;
+        String[] best = null;
         int bestHeight = -1;
         long bestBandwidth = -1;
-        String fallbackUrl = null;
+        String[] fallback = null;
         long fallbackBandwidth = Long.MAX_VALUE;
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i].trim();
@@ -304,20 +345,54 @@ public final class HlsDownloader {
                 bandwidth = Long.parseLong(bm.group(1));
             }
             String abs = SourceResolver.resolveRelative(baseUrl, uri);
+            String[] cand = {abs, attr(line, "AUDIO"),
+                    attr(line, "CODECS")};
             if (maxHeight <= 0 || height == 0 || height <= maxHeight) {
                 if (height > bestHeight
                         || (height == bestHeight && bandwidth > bestBandwidth)) {
                     bestHeight = height;
                     bestBandwidth = bandwidth;
-                    bestUrl = abs;
+                    best = cand;
                 }
             }
             if (bandwidth > 0 && bandwidth < fallbackBandwidth) {
                 fallbackBandwidth = bandwidth;
-                fallbackUrl = abs;
+                fallback = cand;
             }
         }
-        return bestUrl != null ? bestUrl : fallbackUrl;
+        return best != null ? best : fallback;
+    }
+
+    private static String audioRenditionUrl(String master, String baseUrl,
+                                            String groupId) {
+        for (String rawLine : master.split("\n")) {
+            String line = rawLine.trim();
+            if (!line.startsWith("#EXT-X-MEDIA:")) {
+                continue;
+            }
+            if (!"AUDIO".equalsIgnoreCase(attr(line, "TYPE"))) {
+                continue;
+            }
+            if (!groupId.equals(attr(line, "GROUP-ID"))) {
+                continue;
+            }
+            String uri = attr(line, "URI");
+            if (uri != null && !uri.isEmpty()) {
+                return SourceResolver.resolveRelative(baseUrl, uri);
+            }
+        }
+        return null;
+    }
+
+    private static void copyFile(File from, File to) throws IOException {
+        try (FileInputStream in = new FileInputStream(from);
+             FileOutputStream out = new FileOutputStream(to)) {
+            byte[] buf = new byte[256 * 1024];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+        }
     }
 
     private static byte[] fetchSegment(Segment s, byte[] buf)

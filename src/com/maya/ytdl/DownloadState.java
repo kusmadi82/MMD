@@ -16,7 +16,7 @@ public final class DownloadState {
             "Siap. Tempel link YouTube, pilih format, klik DOWNLOAD.";
 
     private static final StringBuilder logBuf = new StringBuilder(
-            "MMD v1.15 siap. Log proses tampil di sini.\n");
+            "MMD v1.16 siap. Log proses tampil di sini.\n");
     private static Listener listener;
 
     // v1.15: permintaan clear form dari DownloadService sesudah job

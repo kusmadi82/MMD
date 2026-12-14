@@ -663,7 +663,8 @@ public class DownloadService extends Service {
         }
         File tmp = null;
         try {
-            if (r.kind == SourceResolver.Kind.HLS) {
+            if (r.kind == SourceResolver.Kind.HLS
+                    || r.kind == SourceResolver.Kind.DAILYMOTION) {
                 tmp = File.createTempFile("tmp_hls", ".bin", tmpDir());
                 resetProgressAccounting(100);
                 final long[] hlsStart = {System.currentTimeMillis()};
