@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.11** (versionCode 11) · Package: `com.maya.ytdl` ·
+Versi: **1.12** (versionCode 12) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -36,7 +36,14 @@ Copyright (C) 2026 Madi & Maya
   AES-128 standar didukung, DRM (Widevine/FairPlay) tidak bisa.
 - **File apa aja** — ZIP, RAR, 7z, APK, PDF, gambar, audio, dokumen,
   dll. Nama file dari Content-Disposition / ujung URL, ekstensi dari
-  Content-Type kalau URL tidak punya.
+  Content-Type kalau URL tidak punya. Sejak 1.12 ekstensi file dikenal
+  di segmen path mana pun terdeteksi sebagai file — termasuk pola
+  SourceForge `.../file.iso/download` — dan link SourceForge
+  diarahkan langsung ke host mirror resminya. Jalur file memakai
+  User-Agent app (UA Chrome palsu kena 403 challenge Cloudflare di
+  SourceForge), header Accept/Accept-Language wajar, dan cookie
+  sederhana diteruskan antar-redirect. Log menampilkan URL akhir
+  sesudah redirect + ukuran file.
 - **Pilihan kualitas video** muncul buat link video; **file langsung**
   tampil nama + ukurannya lalu tinggal klik DOWNLOAD.
 - **Download ngebut** — 24 koneksi paralel, chunk Range 512 KB,

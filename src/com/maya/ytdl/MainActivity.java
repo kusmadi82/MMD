@@ -229,6 +229,15 @@ public class MainActivity extends Activity {
                             info += " — klik DOWNLOAD.";
                             textInfo.setText(info);
                             setFormatVisible(false);
+                        } else if (kind == SourceResolver.Kind.DIRECT_FILE
+                                || kind == SourceResolver.Kind.DIRECT_VIDEO
+                                || kind == SourceResolver.Kind.DIRECT_AUDIO) {
+                            String name = SourceResolver.fileNameInPath(url);
+                            textInfo.setText("File: "
+                                    + (name != null ? name
+                                            : SourceResolver.kindLabel(kind))
+                                    + " — klik DOWNLOAD.");
+                            setFormatVisible(false);
                         } else {
                             textInfo.setText("Terdeteksi: halaman web"
                                     + " — videonya dicari otomatis,"

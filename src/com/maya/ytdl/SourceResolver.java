@@ -47,6 +47,12 @@ public final class SourceResolver {
     private static final String UA_MOBILE =
             "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 "
             + "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+    // UA app buat jalur file langsung. JANGAN pakai UA Chrome palsu di
+    // sini: Cloudflare (mis. SourceForge) membalas 403 challenge karena
+    // sidik jari TLS tidak cocok dengan UA browser (terbukti 14 Des 2026:
+    // UA Chrome/Mozilla -> 403, UA app/Dalvik -> 302 ke mirror).
+    static final String UA_APP =
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.12";
 
     private SourceResolver() {
     }
@@ -73,6 +79,19 @@ public final class SourceResolver {
         }
         if (path.endsWith(".m3u8")) {
             return Kind.HLS;
+        }
+        // Ekstensi file dikenal di segmen mana pun, bukan cuma ujung:
+        // pola SourceForge ".../file.iso/download" harus jalur file,
+        // bukan halaman web (bug 14 Des 2026).
+        String segExt = fileExtInPath(path);
+        if (segExt != null) {
+            if (isVideoExt(segExt)) {
+                return Kind.DIRECT_VIDEO;
+            }
+            if (isAudioExt(segExt)) {
+                return Kind.DIRECT_AUDIO;
+            }
+            return Kind.DIRECT_FILE;
         }
         String ext = extensionOf(path);
         if (isVideoExt(ext)) {
@@ -416,6 +435,7 @@ public final class SourceResolver {
 
     private static Result resolveDirect(String url, Kind kind)
             throws IOException {
+        url = rewriteSourceForge(url);
         HttpURLConnection c = openFollowing(url, "HEAD", null);
         int code = c.getResponseCode();
         if (code == 405 || code == 403 || code == 501) {
@@ -445,7 +465,15 @@ public final class SourceResolver {
             }
             r.sizeBytes = len;
             r.fileName = fileNameFromHeaders(c, r.mediaUrl, r.mime);
+            String inPath = fileNameInPath(url);
+            if (inPath != null && (r.fileName == null
+                    || !r.fileName.contains("."))) {
+                r.fileName = inPath;
+            }
             r.title = r.fileName;
+            r.note = "URL akhir: " + r.mediaUrl
+                    + (r.sizeBytes > 0
+                            ? " (" + r.sizeBytes + " byte)" : "");
             return r;
         } finally {
             c.disconnect();
@@ -470,6 +498,10 @@ public final class SourceResolver {
                 }
             }
         }
+        String inPath = fileNameInPath(url);
+        if (inPath != null) {
+            return inPath;
+        }
         String path = pathOf(url);
         String last = path.substring(path.lastIndexOf('/') + 1);
         try {
@@ -493,19 +525,24 @@ public final class SourceResolver {
     static HttpURLConnection openFollowing(String url, String method,
                                            String range) throws IOException {
         String cur = url;
-        for (int hop = 0; hop <= 5; hop++) {
+        java.util.Map<String, String> cookies =
+                new java.util.LinkedHashMap<>();
+        for (int hop = 0; hop <= 8; hop++) {
             HttpURLConnection c =
                     (HttpURLConnection) new URL(cur).openConnection();
             c.setInstanceFollowRedirects(false);
             c.setRequestMethod(method);
             c.setConnectTimeout(20000);
             c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", UA_DESKTOP);
-            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9,id;q=0.8");
+            applyBrowserHeaders(c, UA_APP);
+            if (!cookies.isEmpty()) {
+                c.setRequestProperty("Cookie", cookieHeader(cookies));
+            }
             if (range != null) {
                 c.setRequestProperty("Range", range);
             }
             int code = c.getResponseCode();
+            collectCookies(c, cookies);
             if (code == 301 || code == 302 || code == 303
                     || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");
@@ -530,18 +567,36 @@ public final class SourceResolver {
 
     static String fetchText(String url, String ua, int maxBytes)
             throws IOException {
+        try {
+            return fetchTextOnce(url, ua, maxBytes);
+        } catch (IOException e) {
+            // UA browser palsu kena challenge Cloudflare di sebagian
+            // situs (403); coba sekali lagi pakai UA app.
+            if (!UA_APP.equals(ua) && e.getMessage() != null
+                    && e.getMessage().startsWith("HTTP 403")) {
+                return fetchTextOnce(url, UA_APP, maxBytes);
+            }
+            throw e;
+        }
+    }
+
+    private static String fetchTextOnce(String url, String ua, int maxBytes)
+            throws IOException {
         String cur = url;
-        for (int hop = 0; hop <= 5; hop++) {
+        java.util.Map<String, String> cookies =
+                new java.util.LinkedHashMap<>();
+        for (int hop = 0; hop <= 8; hop++) {
             HttpURLConnection c =
                     (HttpURLConnection) new URL(cur).openConnection();
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(20000);
             c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", ua);
-            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9,id;q=0.8");
-            c.setRequestProperty("Accept",
-                    "text/html,application/xhtml+xml,application/json,*/*");
+            applyBrowserHeaders(c, ua);
+            if (!cookies.isEmpty()) {
+                c.setRequestProperty("Cookie", cookieHeader(cookies));
+            }
             int code = c.getResponseCode();
+            collectCookies(c, cookies);
             if (code == 301 || code == 302 || code == 303
                     || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");
@@ -585,6 +640,52 @@ public final class SourceResolver {
             }
         }
         throw new IOException("Terlalu banyak redirect");
+    }
+
+    // Header wajar seperti browser, kecuali UA diatur pemanggil:
+    // jalur file pakai UA app (UA Chrome palsu kena 403 Cloudflare),
+    // jalur scrape halaman tetap UA desktop.
+    static void applyBrowserHeaders(HttpURLConnection c, String ua) {
+        c.setRequestProperty("User-Agent", ua);
+        c.setRequestProperty("Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                + "image/avif,image/webp,*/*;q=0.8");
+        c.setRequestProperty("Accept-Language",
+                "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7");
+    }
+
+    private static void collectCookies(HttpURLConnection c,
+                                       java.util.Map<String, String> jar) {
+        java.util.List<String> setCookies =
+                c.getHeaderFields().get("Set-Cookie");
+        if (setCookies == null) {
+            setCookies = c.getHeaderFields().get("set-cookie");
+        }
+        if (setCookies == null) {
+            return;
+        }
+        for (String sc : setCookies) {
+            if (sc == null) {
+                continue;
+            }
+            String pair = sc.split(";", 2)[0].trim();
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                jar.put(pair.substring(0, eq).trim(),
+                        pair.substring(eq + 1).trim());
+            }
+        }
+    }
+
+    private static String cookieHeader(java.util.Map<String, String> jar) {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : jar.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
     }
 
     // ---------- parsing helper ----------
@@ -707,6 +808,10 @@ public final class SourceResolver {
     }
 
     private static String baseNameFromUrl(String url, String fallback) {
+        String inPath = fileNameInPath(url);
+        if (inPath != null) {
+            return inPath;
+        }
         String path = pathOf(url);
         String last = path.substring(path.lastIndexOf('/') + 1);
         int dot = last.lastIndexOf('.');
@@ -742,6 +847,83 @@ public final class SourceResolver {
         }
         String ext = path.substring(dot + 1).toLowerCase(Locale.US);
         return ext.length() <= 5 ? ext : "";
+    }
+
+    private static final java.util.Set<String> KNOWN_FILE_EXTS =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "iso", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2",
+                    "xz", "zst", "apk", "apks", "xapk", "pdf", "exe", "msi",
+                    "dmg", "img", "bin", "deb", "rpm", "jar", "epub", "mobi",
+                    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt",
+                    "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg",
+                    "mp4", "webm", "mkv", "mov", "avi", "3gp", "m4v", "ts",
+                    "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"));
+
+    // Ekstensi file dikenal dari segmen path mana pun (terakhir yang
+    // cocok), mis. "/a/file.iso/download" -> "iso". Null kalau tidak ada.
+    static String fileExtInPath(String path) {
+        String found = null;
+        for (String seg : path.split("/")) {
+            int dot = seg.lastIndexOf('.');
+            if (dot > 0 && dot < seg.length() - 1) {
+                String ext = seg.substring(dot + 1).toLowerCase(Locale.US);
+                if (KNOWN_FILE_EXTS.contains(ext)) {
+                    found = ext;
+                }
+            }
+        }
+        return found;
+    }
+
+    // Nama file dari segmen path yang berekstensi dikenal, mis.
+    // ".../lingmo-os-3.0.5.iso/download" -> "lingmo-os-3.0.5.iso".
+    static String fileNameInPath(String url) {
+        String path = pathOf(url);
+        String found = null;
+        for (String seg : path.split("/")) {
+            int dot = seg.lastIndexOf('.');
+            if (dot > 0 && dot < seg.length() - 1
+                    && KNOWN_FILE_EXTS.contains(
+                            seg.substring(dot + 1).toLowerCase(Locale.US))) {
+                found = seg;
+            }
+        }
+        if (found == null) {
+            return null;
+        }
+        try {
+            found = URLDecoder.decode(found, "UTF-8");
+        } catch (Exception ignored) {
+        }
+        return sanitizeFileName(found);
+    }
+
+    // Link SourceForge diarahkan langsung ke host mirror resmi,
+    // melewati halaman sourceforge.net yang kena challenge Cloudflare:
+    // sourceforge.net/projects/<proj>/files/<path>[/download]
+    //   -> downloads.sourceforge.net/project/<proj>/<path>
+    static String rewriteSourceForge(String url) {
+        String host = hostOf(url);
+        if (!host.equals("sourceforge.net")
+                && !host.endsWith(".sourceforge.net")) {
+            return url;
+        }
+        if (host.startsWith("downloads.")
+                || host.endsWith(".dl.sourceforge.net")) {
+            return url;
+        }
+        String path = pathOf(url);
+        java.util.regex.Matcher m = Pattern.compile(
+                "^/projects/([^/]+)/files/(.+?)(?:/download)?$").matcher(path);
+        if (!m.find()) {
+            return url;
+        }
+        String rest = m.group(2);
+        if (fileExtInPath("/" + rest) == null) {
+            return url;
+        }
+        return "https://downloads.sourceforge.net/project/"
+                + m.group(1) + "/" + rest;
     }
 
     private static boolean isVideoExt(String ext) {

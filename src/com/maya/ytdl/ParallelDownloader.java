@@ -63,6 +63,18 @@ public class ParallelDownloader {
     private static final String UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             + "(KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+    // Host di belakang Cloudflare (SourceForge dkk) membalas 403
+    // challenge buat UA Chrome palsu; pakai UA app buat host itu.
+    private static final String UA_APP =
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.12";
+
+    private static String uaFor(String urlStr) {
+        String h = SourceResolver.hostOf(urlStr);
+        if (h.endsWith("sourceforge.net")) {
+            return UA_APP;
+        }
+        return UA;
+    }
 
     private final int connections;
     private volatile boolean cancelled = false;
@@ -439,7 +451,10 @@ public class ParallelDownloader {
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(CONNECT_TIMEOUT_MS);
             c.setReadTimeout(READ_TIMEOUT_MS);
-            c.setRequestProperty("User-Agent", UA);
+            c.setRequestProperty("User-Agent", uaFor(cur));
+            c.setRequestProperty("Accept", "*/*");
+            c.setRequestProperty("Accept-Language",
+                    "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7");
             if (range != null) {
                 c.setRequestProperty("Range", range);
             }
