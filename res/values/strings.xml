@@ -8,4 +8,10 @@
         <item>Audio MP3</item>
         <item>Audio M4A</item>
     </string-array>
+    <string-array name="subtitle_langs">
+        <item>ID</item>
+        <item>Auto to ID</item>
+        <item>Malay</item>
+        <item>EN</item>
+    </string-array>
 </resources>

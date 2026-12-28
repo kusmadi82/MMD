@@ -40,6 +40,7 @@ public class MainActivity extends Activity {
     private Button btnDownload;
     private Button btnStop;
     private Switch switchSubtitle;
+    private Spinner spinnerSubtitleLang;
     private Button btnFolder;
     private String folderUri;
     private ProgressBar progressBar;
@@ -93,6 +94,33 @@ public class MainActivity extends Activity {
                                                  boolean checked) {
                         prefs.edit().putBoolean(
                                 "subtitle_otomatis", checked).apply();
+                    }
+                });
+        // v1.23: pilihan bahasa subtitle ID / Auto to ID (default)
+        // / Malay / EN, disimpan.
+        spinnerSubtitleLang = findViewById(R.id.spinner_subtitle_lang);
+        ArrayAdapter<CharSequence> subAdapter =
+                ArrayAdapter.createFromResource(this,
+                        R.array.subtitle_langs,
+                        android.R.layout.simple_spinner_item);
+        subAdapter.setDropDownViewResource(
+                android.R.layout.simple_spinner_dropdown_item);
+        spinnerSubtitleLang.setAdapter(subAdapter);
+        spinnerSubtitleLang.setSelection(
+                prefs.getInt("subtitle_bahasa", 1));
+        spinnerSubtitleLang.setOnItemSelectedListener(
+                new android.widget.AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(
+                            android.widget.AdapterView<?> parent,
+                            View view, int position, long id) {
+                        prefs.edit().putInt(
+                                "subtitle_bahasa", position).apply();
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            android.widget.AdapterView<?> parent) {
                     }
                 });
         progressBar = findViewById(R.id.progress_bar);
@@ -528,6 +556,8 @@ public class MainActivity extends Activity {
         start.putExtra(DownloadService.EXTRA_FMT, fmt);
         start.putExtra(DownloadService.EXTRA_SUBTITLE,
                 switchSubtitle.isChecked());
+        start.putExtra(DownloadService.EXTRA_SUBTITLE_LANG,
+                spinnerSubtitleLang.getSelectedItemPosition());
         if (folderUri != null) {
             start.putExtra(DownloadService.EXTRA_FOLDER, folderUri);
         }

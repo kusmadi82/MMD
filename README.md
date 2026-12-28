@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.22** (versionCode 22) · Package: `com.maya.ytdl` ·
+Versi: **1.23** (versionCode 23) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -125,6 +125,17 @@ Copyright (C) 2026 Madi & Maya
 - **Nama file Unicode utuh (1.21)** — judul hanzi/emoji tidak
   lagi jadi garis bawah; yang diganti cuma karakter terlarang
   filesystem. Nama video dan `.srt` selalu sama persis.
+- **Bahasa subtitle: ID / Auto to ID / Malay / EN (1.23)** —
+  dropdown "Bahasa subtitle:" di bawah toggle subtitle, default
+  **Auto to ID** (auto-translate ke Indonesia dari track asli
+  video), pilihan tersimpan. Fix bug 1.22 subtitle turun bahasa
+  Cina: `&tlang=id` di URL playlist HLS timedtext diabaikan
+  YouTube; sekarang parameter `lang=` diganti per segmen
+  timedtext (terbukti menghasilkan Indonesia) dan bahasa hasil
+  diverifikasi dari header VTT. Nama file `.id.srt` (ID/Auto to
+  ID), `.ms.srt` (Malay), `.en.srt` (EN). Kalau jalur bahasa
+  pilihan gagal semua, bahasa asli diturunkan dengan catatan
+  jelas di log, tidak diam-diam.
 - **Download stabil: watchdog + retry + resume (1.22)** —
   koneksi macet >20 detik diputus dan potongannya diulang dari
   byte terakhir lewat koneksi baru, retry per potongan dengan
@@ -159,10 +170,10 @@ dependensi NewPipeExtractor dkk di folder `../libs` relatif terhadap
 folder ini (lihat `build-v17.py`).
 
 ```bash
-python3 build-v22.py
+python3 build-v23.py
 ```
 
-Hasilnya APK v1.22 di folder induk, ditandatangani
+Hasilnya APK v1.23 di folder induk, ditandatangani
 debug keystore lokal (`~/.android/debug.keystore`). Ikon launcher
 PNG tidak disertakan di repo ini; sediakan `res/mipmap-*/ic_launcher*.png`
 sendiri sebelum build.
