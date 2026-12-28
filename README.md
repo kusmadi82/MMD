@@ -4,7 +4,7 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.23** (versionCode 23) · Package: `com.maya.ytdl` ·
+Versi: **1.24** (versionCode 24) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
@@ -136,6 +136,17 @@ Copyright (C) 2026 Madi & Maya
   ID), `.ms.srt` (Malay), `.en.srt` (EN). Kalau jalur bahasa
   pilihan gagal semua, bahasa asli diturunkan dengan catatan
   jelas di log, tidak diam-diam.
+- **Auto to ID tahan banting + Hanya subtitle (1.24)** — track
+  bahasa pilihan langsung dicoba duluan di semua mode, lalu
+  semua track asli dicoba bergantian (`lang=` buat track ASR,
+  `&tlang=` buat track manual yang `lang=`-nya balik kosong),
+  HTTP 429 rate-limit di-retry backoff, tiap jalur gagal
+  dicatat di log (status + sebab), bahasa asli hanya turun
+  sesudah semua jalur habis dengan nama jujur. Tombol
+  **"Hanya subtitle (.srt)"**: tempel link, pilih bahasa,
+  tekan tombol itu = cuma `.srt` yang turun, video tidak
+  didownload ulang; nama dari judul video + kode bahasa,
+  folder sama seperti aturan video.
 - **Download stabil: watchdog + retry + resume (1.22)** —
   koneksi macet >20 detik diputus dan potongannya diulang dari
   byte terakhir lewat koneksi baru, retry per potongan dengan

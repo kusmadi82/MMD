@@ -39,6 +39,7 @@ public class MainActivity extends Activity {
     private Spinner spinnerFormat;
     private Button btnDownload;
     private Button btnStop;
+    private Button btnSubtitleOnly;
     private Switch switchSubtitle;
     private Spinner spinnerSubtitleLang;
     private Button btnFolder;
@@ -80,6 +81,7 @@ public class MainActivity extends Activity {
         spinnerFormat = findViewById(R.id.spinner_format);
         btnDownload = findViewById(R.id.btn_download);
         btnStop = findViewById(R.id.btn_stop);
+        btnSubtitleOnly = findViewById(R.id.btn_subtitle_only);
         switchSubtitle = findViewById(R.id.switch_subtitle);
         // v1.20: pilihan ON/OFF subtitle otomatis disimpan,
         // default ON (Madi yang minta fitur ini).
@@ -172,6 +174,16 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 startDownload();
+            }
+        });
+
+        // v1.24 (Madi): hanya subtitle .srt, video tidak
+        // didownload ulang.
+        btnSubtitleOnly.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startDownload(spinnerFormat.getSelectedItemPosition(),
+                        true);
             }
         });
 
@@ -531,10 +543,11 @@ public class MainActivity extends Activity {
     }
 
     private void startDownload() {
-        startDownload(spinnerFormat.getSelectedItemPosition());
+        startDownload(spinnerFormat.getSelectedItemPosition(), false);
     }
 
-    private void startDownload(final int fmt) {
+    private void startDownload(final int fmt,
+                               final boolean subtitleOnly) {
         final String url = inputUrl.getText().toString().trim();
         if (url.isEmpty()) {
             Toast.makeText(this, "Tempel dulu link-nya.",
@@ -558,6 +571,8 @@ public class MainActivity extends Activity {
                 switchSubtitle.isChecked());
         start.putExtra(DownloadService.EXTRA_SUBTITLE_LANG,
                 spinnerSubtitleLang.getSelectedItemPosition());
+        start.putExtra(DownloadService.EXTRA_SUBTITLE_ONLY,
+                subtitleOnly);
         if (folderUri != null) {
             start.putExtra(DownloadService.EXTRA_FOLDER, folderUri);
         }
