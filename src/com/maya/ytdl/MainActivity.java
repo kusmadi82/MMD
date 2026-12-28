@@ -19,10 +19,12 @@ import android.widget.EditText;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
+import android.widget.CompoundButton;
 import android.widget.TextView;
 import android.widget.Toast;
 
-// MayaMadi Downloader (MMD) 1.15 — Activity cuma UI. Download jalan
+// MayaMadi Downloader (MMD) 1.18 — Activity cuma UI. Download jalan
 // di DownloadService (foreground service), jadi app diminimalkan /
 // digeser dari recent tidak membatalkan download lagi. Paste link ->
 // app deteksi otomatis sumbernya (YouTube/FB/X/web/HLS/file): video
@@ -37,6 +39,9 @@ public class MainActivity extends Activity {
     private Spinner spinnerFormat;
     private Button btnDownload;
     private Button btnStop;
+    private Switch switchSubtitle;
+    private Button btnFolder;
+    private String folderUri;
     private ProgressBar progressBar;
     private TextView textStatus;
     private TextView textLog;
@@ -74,6 +79,22 @@ public class MainActivity extends Activity {
         spinnerFormat = findViewById(R.id.spinner_format);
         btnDownload = findViewById(R.id.btn_download);
         btnStop = findViewById(R.id.btn_stop);
+        switchSubtitle = findViewById(R.id.switch_subtitle);
+        // v1.20: pilihan ON/OFF subtitle otomatis disimpan,
+        // default ON (Madi yang minta fitur ini).
+        final android.content.SharedPreferences prefs =
+                getSharedPreferences("mmd", MODE_PRIVATE);
+        switchSubtitle.setChecked(
+                prefs.getBoolean("subtitle_otomatis", true));
+        switchSubtitle.setOnCheckedChangeListener(
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b,
+                                                 boolean checked) {
+                        prefs.edit().putBoolean(
+                                "subtitle_otomatis", checked).apply();
+                    }
+                });
         progressBar = findViewById(R.id.progress_bar);
         textStatus = findViewById(R.id.text_status);
         textLog = findViewById(R.id.text_log);
@@ -126,6 +147,44 @@ public class MainActivity extends Activity {
             }
         });
 
+
+        // v1.20: pilihan folder tujuan (SAF). Default Download.
+        btnFolder = findViewById(R.id.btn_folder);
+        folderUri = prefs.getString("folder_uri", null);
+        refreshFolderLabel();
+        btnFolder.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Intent pick = new Intent(
+                        Intent.ACTION_OPEN_DOCUMENT_TREE);
+                pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                try {
+                    startActivityForResult(pick, 42);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                            "Pemilih folder tidak tersedia di HP ini.",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        findViewById(R.id.btn_folder_reset)
+                .setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        folderUri = null;
+                        prefs.edit().remove("folder_uri")
+                                .remove("folder_name").apply();
+                        refreshFolderLabel();
+                        Toast.makeText(MainActivity.this,
+                                "Folder balik ke otomatis (Video/Music/Download).",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+
+        handleIncomingIntent(getIntent());
+
         btnStop.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -140,6 +199,125 @@ public class MainActivity extends Activity {
                 clearForm();
             }
         });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != 42 || resultCode != RESULT_OK
+                || data == null || data.getData() == null) {
+            return;
+        }
+        android.net.Uri uri = data.getData();
+        try {
+            getContentResolver().takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+        folderUri = uri.toString();
+        String name = folderDisplayName(uri);
+        getSharedPreferences("mmd", MODE_PRIVATE).edit()
+                .putString("folder_uri", folderUri)
+                .putString("folder_name", name).apply();
+        refreshFolderLabel();
+        Toast.makeText(this, "Folder tujuan: " + name,
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private String folderDisplayName(android.net.Uri uri) {
+        try {
+            String docId = android.provider.DocumentsContract
+                    .getTreeDocumentId(uri);
+            String[] parts = docId.split(":");
+            String tail = parts.length > 1 ? parts[1] : docId;
+            if (tail == null || tail.isEmpty()) {
+                return "Penyimpanan internal";
+            }
+            int slash = tail.lastIndexOf('/');
+            return slash >= 0 ? tail.substring(slash + 1) : tail;
+        } catch (Exception e) {
+            return "Folder pilihan";
+        }
+    }
+
+    private void refreshFolderLabel() {
+        if (btnFolder == null) {
+            return;
+        }
+        if (folderUri == null) {
+            btnFolder.setText("Otomatis (Video/Music/Download)");
+        } else {
+            String name = getSharedPreferences("mmd", MODE_PRIVATE)
+                    .getString("folder_name", "Folder pilihan");
+            btnFolder.setText(name);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    // MMD 1.18 integrasi Chrome: Share -> MMD (ACTION_SEND teks),
+    // Open with link Drive (ACTION_VIEW), teks terpilih
+    // (PROCESS_TEXT). Link yang masuk langsung diisi + download
+    // jalan sendiri, jadi dari Chrome cukup Share -> MMD.
+    // Android tidak mengizinkan mengganti downloader bawaan Chrome
+    // secara native; intent/share ini jalur maksimalnya.
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String url = extractUrl(intent);
+        if (url == null) {
+            return;
+        }
+        inputUrl.setText(url);
+        if (!DownloadState.running) {
+            startDownload();
+        } else {
+            Toast.makeText(this,
+                    "Download lain lagi jalan, link ini antre di form.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static String extractUrl(Intent intent) {
+        String action = intent.getAction();
+        String candidate = null;
+        if (Intent.ACTION_VIEW.equals(action)
+                && intent.getData() != null) {
+            candidate = intent.getData().toString();
+        } else if (Intent.ACTION_SEND.equals(action)
+                || Intent.ACTION_PROCESS_TEXT.equals(action)) {
+            CharSequence t = intent.getCharSequenceExtra(
+                    Intent.ACTION_PROCESS_TEXT.equals(action)
+                            ? Intent.EXTRA_PROCESS_TEXT
+                            : Intent.EXTRA_TEXT);
+            if (t != null) {
+                candidate = t.toString();
+            }
+        }
+        if (candidate == null) {
+            return null;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("https?://[^\\s<>\"']+")
+                .matcher(candidate);
+        if (!m.find()) {
+            return null;
+        }
+        String url = m.group();
+        // Buang tanda baca ekor dari teks share.
+        while (!url.isEmpty() && ").,;!".indexOf(
+                url.charAt(url.length() - 1)) >= 0) {
+            url = url.substring(0, url.length() - 1);
+        }
+        return url;
     }
 
     @Override
@@ -250,10 +428,16 @@ public class MainActivity extends Activity {
         if (kind == SourceResolver.Kind.YOUTUBE
                 || kind == SourceResolver.Kind.FACEBOOK
                 || kind == SourceResolver.Kind.X
+                || kind == SourceResolver.Kind.DAILYMOTION
+                || kind == SourceResolver.Kind.TIKTOK
                 || kind == SourceResolver.Kind.HLS) {
             textInfo.setText("Terdeteksi: "
                     + SourceResolver.kindLabel(kind)
-                    + " — pilih kualitas, klik DOWNLOAD.");
+                    + (kind == SourceResolver.Kind.YOUTUBE
+                            ? " — pilih kualitas, klik DOWNLOAD. "
+                                    + "Subtitle otomatis ikut kalau "
+                                    + "toggle-nya ON."
+                            : " — pilih kualitas, klik DOWNLOAD."));
             textInfo.setVisibility(View.VISIBLE);
             setFormatVisible(true);
             return;
@@ -319,6 +503,10 @@ public class MainActivity extends Activity {
     }
 
     private void startDownload() {
+        startDownload(spinnerFormat.getSelectedItemPosition());
+    }
+
+    private void startDownload(final int fmt) {
         final String url = inputUrl.getText().toString().trim();
         if (url.isEmpty()) {
             Toast.makeText(this, "Tempel dulu link-nya.",
@@ -337,8 +525,12 @@ public class MainActivity extends Activity {
         Intent start = new Intent(this, DownloadService.class);
         start.setAction(DownloadService.ACTION_START);
         start.putExtra(DownloadService.EXTRA_URL, url);
-        start.putExtra(DownloadService.EXTRA_FMT,
-                spinnerFormat.getSelectedItemPosition());
+        start.putExtra(DownloadService.EXTRA_FMT, fmt);
+        start.putExtra(DownloadService.EXTRA_SUBTITLE,
+                switchSubtitle.isChecked());
+        if (folderUri != null) {
+            start.putExtra(DownloadService.EXTRA_FOLDER, folderUri);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(start);
         } else {

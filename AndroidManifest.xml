@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.maya.ytdl"
-    android:versionCode="16"
-    android:versionName="1.16">
+    android:versionCode="22"
+    android:versionName="1.22">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- v5: download jalan di foreground service biar tidak batal
@@ -26,10 +26,35 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden">
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 1.18 integrasi Chrome: Share link -> MMD -->
+            <intent-filter android:label="Download pakai MMD">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- Teks link terpilih -> Download pakai MMD -->
+            <intent-filter android:label="Download pakai MMD">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- Open with: link Google Drive -->
+            <intent-filter android:label="Download pakai MMD">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https"
+                    android:host="drive.google.com" />
+                <data android:scheme="https"
+                    android:host="drive.usercontent.google.com" />
+                <data android:scheme="https"
+                    android:host="docs.google.com" />
             </intent-filter>
         </activity>
         <service

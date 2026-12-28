@@ -82,6 +82,54 @@
             android:layout_marginTop="6dp"
             android:background="@color/inputBg" />
 
+        <Switch
+            android:id="@+id/switch_subtitle"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="10dp"
+            android:checked="true"
+            android:text="Download subtitle otomatis (.srt)"
+            android:textColor="@color/textPrimary"
+            android:textSize="15sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Folder:"
+                android:textColor="@color/textPrimary"
+                android:textSize="15sp" />
+
+            <Button
+                android:id="@+id/btn_folder"
+                android:layout_width="0dp"
+                android:layout_height="48dp"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:background="@color/btnBg"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Otomatis (Video/Music/Download)"
+                android:textColor="@color/textPrimary"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btn_folder_reset"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginStart="8dp"
+                android:background="@color/btnBg"
+                android:text="Reset"
+                android:textColor="@color/textPrimary"
+                android:textSize="14sp" />
+        </LinearLayout>
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

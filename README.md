@@ -4,12 +4,32 @@ Downloader Android serba bisa buatan Madi & Maya. Tempel link apa aja,
 app deteksi sendiri sumbernya, lalu unduh dengan progres persen,
 kecepatan MB/s, dan ETA — di UI maupun notifikasi.
 
-Versi: **1.16** (versionCode 16) · Package: `com.maya.ytdl` ·
+Versi: **1.22** (versionCode 22) · Package: `com.maya.ytdl` ·
 Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE))
 
 Copyright (C) 2026 Madi & Maya
 
 ## Fitur
+
+- **File besar / Google Drive (1.18, fix 1.19)** — 1.19: probe Drive
+  mengikuti form halaman peringatan virus-scan sampai dapat URL
+  uuid + 206 + nama/ukuran asli (1.18 cuma confirm=t, ke-probe
+  jadi file HTML 2 KB lalu loop Range); halaman quota exceeded
+  (EN/ID) dilaporkan jujur dan berhenti, uuid kedaluwarsa di
+  tengah download diambil ulang otomatis, server tanpa Range
+  jatuh ke stream bukan loop segmen.
+- **File besar / Google Drive (1.18)** — downloader pengganti
+  bawaan Chrome: multi-connection per segmen (16 koneksi umum,
+  8 buat Drive) buat kecepatan penuh, resume per segmen yang
+  persisten (koneksi putus, STOP, app ditutup, HP restart ->
+  lanjut dari segmen terakhir, bukan dari nol), retry otomatis
+  dengan backoff. Link Drive bentuk apa pun (`/file/d/.../view`,
+  `open?id=`, `uc?id=`, `download?id=`) dikenali dan halaman
+  peringatan virus-scan file besar dilewati otomatis. Integrasi
+  Chrome lewat Share -> MMD, Open with link Drive, dan teks
+  terpilih; link yang masuk langsung download sendiri. Android
+  tidak mengizinkan mengganti downloader bawaan Chrome secara
+  native, jadi intent/share ini jalur maksimalnya.
 
 - **YouTube** — video 1080p / 720p / 360p (MP4 bersuara) dan audio.
   Video+audio yang terpisah dari YouTube digabung otomatis pakai
@@ -38,13 +58,21 @@ Copyright (C) 2026 Madi & Maya
   bisa — app tidak minta password/cookie. Sejak 1.14 pesan gagal
   di status utama ringkas; daftar percobaan FB yang panjang hanya
   tampil di kotak log, tidak memenuhi layar.
-- **Dailymotion** — sejak 1.16 link `dailymotion.com/video/...`
+- **Dailymotion** — sejak 1.17 link `dailymotion.com/video/...`
   dan `dai.ly/...` dideteksi sendiri; info video diambil dari
   metadata player publik (tanpa login), stream HLS-nya diunduh
   lewat jalur HLS yang sama dengan varian sesuai pilihan Format,
   judul dari metadata jadi nama file. Audio rendition terpisah
   di master playlist digabung muxer sendiri. Video privat /
   berpassword / dibatasi wilayah dilaporkan jujur.
+- **TikTok** — sejak 1.17 link `tiktok.com/@user/video/...`,
+  `vt.tiktok.com/...`, dan `vm.tiktok.com/...` dideteksi sendiri;
+  stream diambil dari halaman video publik tanpa login, diutamakan
+  `playAddr` yang tanpa watermark (fallback `downloadAddr`
+  ber-watermark kalau playAddr tidak ada). Media CDN TikTok butuh
+  Referer halaman + cookie tamu dari fetch halaman publik itu
+  (bukan cookie akun). Video privat / wajib login / dibatasi
+  wilayah dilaporkan jujur.
 - **X (Twitter)** — video dari postingan publik, varian MP4 sesuai
   pilihan kualitas, tanpa login.
 - **Halaman web umum** — dicari videonya otomatis dari `og:video`,
@@ -78,7 +106,31 @@ Copyright (C) 2026 Madi & Maya
   pilihan Format + progress bar di-reset. Log dan status hasil
   ("Selesai! ..." / "Download dihentikan.") tetap tampil. Kalau
   download gagal, form tidak di-clear supaya link bisa di-retry.
-- Hasil unduhan disimpan ke folder **Download** HP.
+- **Subtitle otomatis YouTube (1.20)** — toggle ON/OFF
+  "Download subtitle otomatis (.srt)" di bawah pilihan Format,
+  default ON, pilihan tersimpan. Tiap video YouTube yang
+  diunduh, subtitle-nya ikut otomatis (prioritas Bahasa
+  Indonesia, auto-translate ke Indonesia kalau track-nya bahasa
+  lain, fallback bahasa asli) jadi file `.srt` dengan nama
+  dasar sama persis dengan videonya dan sefolder, supaya player
+  langsung mengenalinya. Gagal subtitle tidak menggagalkan
+  download video; alasannya ditulis di log.
+- **Folder tujuan otomatis + pilihan folder (1.20)** — video ke
+  folder **Video/Movies**, audio MP3/MP4 audio/M4A ke folder
+  **Music**, ZIP/RAR/APK/PDF/gambar/lain-lain ke folder
+  **Download** saja. Menu **Folder:** buat memilih folder tujuan
+  video sendiri (pemilih folder Android, pilihan tersimpan,
+  tombol Reset buat balik otomatis); folder pilihan tidak bisa
+  diakses -> fallback otomatis, download tidak gagal.
+- **Nama file Unicode utuh (1.21)** — judul hanzi/emoji tidak
+  lagi jadi garis bawah; yang diganti cuma karakter terlarang
+  filesystem. Nama video dan `.srt` selalu sama persis.
+- **Download stabil: watchdog + retry + resume (1.22)** —
+  koneksi macet >20 detik diputus dan potongannya diulang dari
+  byte terakhir lewat koneksi baru, retry per potongan dengan
+  backoff, satu worker gagal tidak membatalkan worker lain,
+  dan bitmap potongan selesai disimpan: STOP/gagal/app mati,
+  tekan DOWNLOAD lagi link+format yang sama = resume.
 
 ## Cara pakai
 
@@ -104,13 +156,13 @@ Copyright (C) 2026 Madi & Maya
 
 Tanpa Gradle. Butuh Android SDK build-tools 34, JDK 17, dan jar
 dependensi NewPipeExtractor dkk di folder `../libs` relatif terhadap
-folder ini (lihat `build-v15.py`).
+folder ini (lihat `build-v17.py`).
 
 ```bash
-python3 build-v15.py
+python3 build-v22.py
 ```
 
-Hasilnya `MMD-Android-v1.15.apk` di folder induk, ditandatangani
+Hasilnya APK v1.22 di folder induk, ditandatangani
 debug keystore lokal (`~/.android/debug.keystore`). Ikon launcher
 PNG tidak disertakan di repo ini; sediakan `res/mipmap-*/ic_launcher*.png`
 sendiri sebelum build.
@@ -129,6 +181,10 @@ Struktur sumber:
 - `src/com/maya/ytdl/HlsDownloader.java` — pengunduh HLS.
 - `src/com/maya/ytdl/StreamPicker.java`, `AndroidClient.java` —
   pemilihan stream YouTube.
+- `src/com/maya/ytdl/SubtitleDownloader.java` — subtitle
+  otomatis YouTube jadi `.srt`.
+- `src/com/maya/ytdl/ResumableDownloader.java` — jalur file
+  langsung dengan resume.
 
 ## Lisensi
 

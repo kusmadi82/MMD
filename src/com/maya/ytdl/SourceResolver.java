@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 public final class SourceResolver {
 
     public enum Kind {
-        YOUTUBE, FACEBOOK, X, DAILYMOTION, HLS, DIRECT_VIDEO,
+        YOUTUBE, FACEBOOK, X, DAILYMOTION, TIKTOK, HLS, DIRECT_VIDEO,
         DIRECT_AUDIO, DIRECT_FILE, WEBPAGE
     }
 
@@ -33,6 +33,9 @@ public final class SourceResolver {
         public String mime;
         public long sizeBytes = -1;
         public String note;       // catatan jujur buat log
+        // Header ekstra wajib buat unduh media (mis. TikTok:
+        // Referer halaman + cookie tamu dari fetch halaman).
+        public java.util.Map<String, String> headers;
     }
 
     public static class ResolveException extends IOException {
@@ -61,7 +64,7 @@ public final class SourceResolver {
     // sidik jari TLS tidak cocok dengan UA browser (terbukti 14 Des 2026:
     // UA Chrome/Mozilla -> 403, UA app/Dalvik -> 302 ke mirror).
     static final String UA_APP =
-            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.16";
+            "Dalvik/2.1.0 (Linux; U; Android 14) MayaMadiDownloader/1.19";
 
     private SourceResolver() {
     }
@@ -86,10 +89,16 @@ public final class SourceResolver {
                 || host.equals("t.co")) {
             return Kind.X;
         }
+        if (host.equals("tiktok.com") || host.endsWith(".tiktok.com")) {
+            return Kind.TIKTOK;
+        }
         if (host.equals("dailymotion.com")
                 || host.endsWith(".dailymotion.com")
                 || host.equals("dai.ly")) {
             return Kind.DAILYMOTION;
+        }
+        if (isDriveHost(host)) {
+            return Kind.DIRECT_FILE;
         }
         if (path.endsWith(".m3u8")) {
             return Kind.HLS;
@@ -128,6 +137,7 @@ public final class SourceResolver {
             case FACEBOOK: return "Facebook";
             case X: return "X (Twitter)";
             case DAILYMOTION: return "Dailymotion";
+            case TIKTOK: return "TikTok";
             case HLS: return "Stream HLS";
             case DIRECT_VIDEO: return "Video langsung";
             case DIRECT_AUDIO: return "Audio langsung";
@@ -149,6 +159,8 @@ public final class SourceResolver {
                 return resolveX(url, maxHeight);
             case DAILYMOTION:
                 return resolveDailymotion(url, maxHeight);
+            case TIKTOK:
+                return resolveTikTok(url, maxHeight);
             case HLS: {
                 Result r = new Result();
                 r.kind = Kind.HLS;
@@ -174,7 +186,7 @@ public final class SourceResolver {
         try {
             Kind k = detect(url);
             if (k == Kind.YOUTUBE || k == Kind.FACEBOOK || k == Kind.X
-                    || k == Kind.DAILYMOTION) {
+                    || k == Kind.DAILYMOTION || k == Kind.TIKTOK) {
                 return null;
             }
             Result r = resolveDirect(url, k == Kind.WEBPAGE
@@ -303,6 +315,68 @@ public final class SourceResolver {
         return m.find() ? unescapeJson(m.group(1)).trim() : null;
     }
 
+
+    // ---------- TikTok ----------
+
+    // Halaman video publik (tanpa login): HTML berisi JSON rehydration
+    // dengan playAddr (stream putar, TANPA watermark) dan downloadAddr
+    // (ada watermark TikTok). Diverifikasi 16 Des 2026 lawan video
+    // publik @official_nct/7707987665974562068: halaman 200 UA mobile,
+    // playAddr terunduh penuh 720x1280 dan frame-nya bersih,
+    // downloadAddr frame-nya ber-watermark. URL media CDN membalas
+    // 403 kalau tanpa cookie tamu dari fetch halaman + Referer URL
+    // halaman videonya; dengan keduanya Range dibalas 206. Cookie di
+    // sini cookie tamu yang dikasih server saat fetch halaman publik,
+    // BUKAN cookie akun pengguna. Link pendek vt/vm.tiktok.com
+    // redirect ke URL kanonis @user/video/ID, diikuti fetch.
+    private static Result resolveTikTok(String url, int maxHeight)
+            throws IOException {
+        FetchedPage page;
+        try {
+            page = fetchPage(url, UA_MOBILE, 3 * 1024 * 1024);
+        } catch (IOException e) {
+            throw new ResolveException(
+                    "Halaman TikTok tidak bisa diambil ("
+                    + e.getMessage() + "). Videonya mungkin privat, "
+                    + "dibatasi wilayah, atau sudah dihapus.");
+        }
+        String html = page.body;
+        String play = jsonStringField(html, "playAddr");
+        String download = jsonStringField(html, "downloadAddr");
+        String media = play != null && play.startsWith("http") ? play
+                : download != null && download.startsWith("http")
+                        ? download : null;
+        if (media == null) {
+            throw new ResolveException(
+                    "Video TikTok ini tidak menyediakan stream publik "
+                    + "(mungkin privat, wajib login, dibatasi wilayah, "
+                    + "atau link-nya bukan link video). App tidak minta "
+                    + "password/cookie akun.");
+        }
+        String desc = jsonStringField(html, "desc");
+        String author = jsonStringField(html, "uniqueId");
+        String title = desc != null && !desc.isEmpty() ? desc
+                : author != null ? "TikTok @" + author : "TikTok";
+        Result r = new Result();
+        r.kind = Kind.TIKTOK;
+        r.mediaUrl = media;
+        r.title = title;
+        r.fileName = sanitizeFileName(title) + ".mp4";
+        r.mime = "video/mp4";
+        r.headers = new java.util.LinkedHashMap<>();
+        r.headers.put("Referer", page.finalUrl);
+        r.headers.put("User-Agent", UA_MOBILE);
+        if (!page.cookies.isEmpty()) {
+            r.headers.put("Cookie", cookieHeader(page.cookies));
+        }
+        r.note = "TikTok via halaman publik ("
+                + (media == play
+                        ? "playAddr, tanpa watermark"
+                        : "downloadAddr, ber-watermark")
+                + ")";
+        return r;
+    }
+
     // ---------- Facebook ----------
 
     // Temuan 14 Des 2026 (link share/v Madi kena HTTP 400 di v1.12,
@@ -315,7 +389,7 @@ public final class SourceResolver {
     // UA app polos (buat mengikuti redirect share/fb.watch sampai ID
     // ketemu) -> m.facebook UA app -> UA desktop terakhir. Tiap
     // percobaan dicatat (status, URL akhir, pola ketemu) buat log.
-    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.16";
+    private static final String UA_APP_PLAIN = "MayaMadiDownloader/1.19";
 
     private static final class FbPage {
         int status = -1;
@@ -853,14 +927,249 @@ public final class SourceResolver {
         return r;
     }
 
+    // ---------- Google Drive (MMD 1.18) ----------
+
+    static boolean isDriveHost(String host) {
+        return host.equals("drive.google.com")
+                || host.equals("drive.usercontent.google.com")
+                || host.equals("docs.google.com");
+    }
+
+    // Ambil file ID dari semua bentuk link Drive:
+    // /file/d/ID/view, /open?id=ID, /uc?id=ID, /download?id=ID.
+    public static String driveFileId(String url) {
+        if (url == null || !isDriveHost(hostOf(url))) {
+            return null;
+        }
+        Matcher m = Pattern.compile("/file/d/([A-Za-z0-9_-]+)")
+                .matcher(url);
+        if (m.find()) {
+            return m.group(1);
+        }
+        m = Pattern.compile("[?&]id=([A-Za-z0-9_-]+)").matcher(url);
+        if (m.find()) {
+            return m.group(1);
+        }
+        return null;
+    }
+
+    // URL dasar download Drive. Buat file besar URL ini membalas
+    // halaman peringatan virus-scan (HTML ~2,5 KB), BUKAN file-nya:
+    // form "Download anyway" di halaman itu berisi hidden field
+    // id/export/authuser/confirm=t/uuid, dan hanya URL hasil form
+    // itu (dengan uuid) yang dibalas 206 + Content-Disposition
+    // attachment + Content-Range total. confirm=t sendirian tanpa
+    // uuid tetap dibalas halaman HTML (bug 1.18, 18 Des 2026:
+    // ke-probe jadi file "download" 2 KB lalu loop Range).
+    // Hanya file yang dishare publik / siapa saja yang punya link;
+    // file privat tetap butuh login dan akan gagal jujur.
+    public static String driveDownloadUrl(String url) {
+        String id = driveFileId(url);
+        if (id == null) {
+            return null;
+        }
+        return "https://drive.usercontent.google.com/download?id="
+                + id + "&export=download&authuser=0";
+    }
+
+    // Halaman quota Drive: file terlalu sering diunduh, Google
+    // menolak sementara (bisa sampai 24 jam). Ini bukan error yang
+    // bisa di-retry detik itu juga; laporkan jujur dan berhenti.
+    public static boolean isDriveQuotaPage(String html) {
+        // Inggris + Indonesia (halaman quota ID = 2079 byte,
+        // persis yang ke-probe di HP Madi 18 Des 2026).
+        return html != null
+                && (html.contains("Quota exceeded")
+                    || html.contains("Too many users have viewed"
+                            + " or downloaded this file")
+                    || html.contains("Kuota melebihi batas")
+                    || html.contains("terlalu banyak pengguna yang"
+                            + " telah melihat atau mendownload"));
+    }
+
+    public static final String DRIVE_QUOTA_MSG =
+            "Google Drive lagi quota exceeded buat file ini "
+            + "(terlalu banyak yang download). Coba lagi nanti, "
+            + "bisa sampai 24 jam. Progres resume aman, "
+            + "tidak mulai dari nol.";
+
+    // Parse form "Download anyway" halaman peringatan virus-scan
+    // jadi URL download asli (action + semua hidden field, termasuk
+    // uuid). Null kalau halaman itu bukan halaman peringatan.
+    public static String parseDriveWarningForm(String html) {
+        if (html == null) {
+            return null;
+        }
+        Matcher fm = Pattern.compile(
+                "(?is)<form[^>]*id=\"download-form\"[^>]*>"
+                + "(.*?)</form>").matcher(html);
+        String formTag = null;
+        String formBody = null;
+        if (fm.find()) {
+            String whole = fm.group(0);
+            formTag = whole.substring(0, whole.indexOf('>') + 1);
+            formBody = fm.group(1);
+        } else {
+            // Fallback: uuid di mana pun di halaman.
+            Matcher um = Pattern.compile(
+                    "name=\"uuid\"\\s+value=\"([^\"]+)\"")
+                    .matcher(html);
+            Matcher im = Pattern.compile(
+                    "name=\"id\"\\s+value=\"([A-Za-z0-9_-]+)\"")
+                    .matcher(html);
+            if (um.find() && im.find()) {
+                return "https://drive.usercontent.google.com"
+                        + "/download?id=" + im.group(1)
+                        + "&export=download&authuser=0&confirm=t&uuid="
+                        + um.group(1);
+            }
+            return null;
+        }
+        String action = attrValue(formTag, "action");
+        if (action == null || action.isEmpty()) {
+            action = "https://drive.usercontent.google.com/download";
+        }
+        StringBuilder q = new StringBuilder();
+        Matcher im = Pattern.compile("(?is)<input[^>]*>").matcher(formBody);
+        while (im.find()) {
+            String tag = im.group(0);
+            String type = attrValue(tag, "type");
+            if (type != null && !type.equalsIgnoreCase("hidden")) {
+                continue;
+            }
+            String name = attrValue(tag, "name");
+            String value = attrValue(tag, "value");
+            if (name == null || value == null) {
+                continue;
+            }
+            if (q.length() > 0) {
+                q.append('&');
+            }
+            try {
+                q.append(java.net.URLEncoder.encode(name, "UTF-8"))
+                        .append('=')
+                        .append(java.net.URLEncoder.encode(
+                                htmlUnescape(value), "UTF-8"));
+            } catch (Exception e) {
+                q.append(name).append('=').append(value);
+            }
+        }
+        if (q.length() == 0
+                || q.toString().indexOf("uuid=") < 0) {
+            return null;
+        }
+        return htmlUnescape(action)
+                + (action.contains("?") ? "&" : "?") + q.toString();
+    }
+
+    private static String attrValue(String tag, String attr) {
+        Matcher m = Pattern.compile(
+                "(?i)" + attr + "\\s*=\\s*\"([^\"]*)\"")
+                .matcher(tag);
+        if (m.find()) {
+            return m.group(1);
+        }
+        m = Pattern.compile(
+                "(?i)" + attr + "\\s*=\\s*'([^']*)'").matcher(tag);
+        return m.find() ? m.group(1) : null;
+    }
+
+    // Nama file dari halaman peringatan (uc-name-size), buat
+    // cadangan kalau Content-Disposition tidak ada.
+    public static String driveNameFromWarning(String html) {
+        if (html == null) {
+            return null;
+        }
+        Matcher m = Pattern.compile(
+                "(?is)uc-name-size[^>]*>\\s*<a[^>]*>([^<]+)</a>")
+                .matcher(html);
+        return m.find() ? sanitizeFileName(htmlUnescape(
+                m.group(1).trim())) : null;
+    }
+
+    static String readBodyLimited(HttpURLConnection c, int maxBytes)
+            throws IOException {
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                if (out.size() >= maxBytes) {
+                    break;
+                }
+            }
+            return out.toString("UTF-8");
+        }
+    }
+
+    static boolean isHtml(HttpURLConnection c) {
+        String ct = c.getContentType();
+        return ct != null && ct.toLowerCase(Locale.US)
+                .startsWith("text/html");
+    }
+
     // ---------- file langsung ----------
 
     private static Result resolveDirect(String url, Kind kind)
             throws IOException {
         url = rewriteSourceForge(url);
-        HttpURLConnection c = openFollowing(url, "HEAD", null);
-        int code = c.getResponseCode();
-        if (code == 405 || code == 403 || code == 501) {
+        String drive = driveDownloadUrl(url);
+        boolean isDrive = drive != null;
+        if (isDrive) {
+            url = drive;
+        }
+        // Drive: HEAD membalas halaman HTML kosong, jadi probe
+        // langsung GET 1 byte. File besar: balasan pertama halaman
+        // peringatan virus-scan (HTML kecil) -> parse form-nya,
+        // ambil URL uuid, probe lagi sampai 206 + attachment +
+        // ukuran nyata. Halaman quota -> berhenti jujur, JANGAN
+        // mulai download segmen dari halaman HTML.
+        HttpURLConnection c = null;
+        int code = -1;
+        String driveCookie = null;
+        String driveName = null;
+        if (isDrive) {
+            for (int hop = 0; hop <= 3; hop++) {
+                c = openFollowing(url, "GET", "bytes=0-0");
+                code = c.getResponseCode();
+                if (code == 200 && isHtml(c)) {
+                    String body = readBodyLimited(c, 65536);
+                    c.disconnect();
+                    c = null;
+                    if (isDriveQuotaPage(body)) {
+                        throw new ResolveException(DRIVE_QUOTA_MSG);
+                    }
+                    String formUrl = parseDriveWarningForm(body);
+                    if (formUrl == null) {
+                        throw new ResolveException(
+                                "Google Drive membalas halaman HTML, "
+                                + "bukan file-nya. File mungkin privat "
+                                + "atau butuh login.");
+                    }
+                    String n = driveNameFromWarning(body);
+                    if (n != null) {
+                        driveName = n;
+                    }
+                    url = formUrl;
+                    continue;
+                }
+                break;
+            }
+            if (c == null) {
+                throw new ResolveException(
+                        "Google Drive tidak kasih file-nya sesudah "
+                        + "halaman peringatan dilewati. Coba lagi nanti.");
+            }
+        } else {
+            c = openFollowing(url, "HEAD", null);
+            code = c.getResponseCode();
+        }
+        String headType = c.getContentType();
+        if (!isDrive && (code == 405 || code == 403 || code == 501
+                || (code == 200 && headType != null
+                        && headType.startsWith("text/html")
+                        && c.getContentLengthLong() <= 0))) {
             c.disconnect();
             c = openFollowing(url, "GET", "bytes=0-0");
             code = c.getResponseCode();
@@ -872,7 +1181,15 @@ public final class SourceResolver {
             }
             Result r = new Result();
             r.kind = kind;
-            r.mediaUrl = c.getURL().toString();
+            // Drive: simpan URL hasil form peringatan (dengan uuid).
+            // Kalau uuid kedaluwarsa di tengah download / resume
+            // besoknya, ResumableDownloader ambil uuid baru sendiri
+            // dari halaman peringatan, progres segmen tidak hilang.
+            r.mediaUrl = isDrive ? url : c.getURL().toString();
+            if (driveCookie != null) {
+                r.headers = new java.util.LinkedHashMap<>();
+                r.headers.put("Cookie", driveCookie);
+            }
             String ct = c.getContentType();
             r.mime = ct != null ? ct.split(";")[0].trim().toLowerCase(Locale.US)
                     : null;
@@ -887,13 +1204,18 @@ public final class SourceResolver {
             }
             r.sizeBytes = len;
             r.fileName = fileNameFromHeaders(c, r.mediaUrl, r.mime);
+            if (driveName != null && (r.fileName == null
+                    || !r.fileName.contains("."))) {
+                r.fileName = driveName;
+            }
             String inPath = fileNameInPath(url);
             if (inPath != null && (r.fileName == null
                     || !r.fileName.contains("."))) {
                 r.fileName = inPath;
             }
             r.title = r.fileName;
-            r.note = "URL akhir: " + r.mediaUrl
+            r.note = (isDrive ? "Google Drive (resume per segmen). "
+                    : "") + "URL akhir: " + r.mediaUrl
                     + (r.sizeBytes > 0
                             ? " (" + r.sizeBytes + " byte)" : "");
             return r;
@@ -1002,7 +1324,19 @@ public final class SourceResolver {
         }
     }
 
+    static final class FetchedPage {
+        String body = "";
+        String finalUrl = "";
+        java.util.Map<String, String> cookies =
+                new java.util.LinkedHashMap<>();
+    }
+
     private static String fetchTextOnce(String url, String ua, int maxBytes)
+            throws IOException {
+        return fetchPage(url, ua, maxBytes).body;
+    }
+
+    private static FetchedPage fetchPage(String url, String ua, int maxBytes)
             throws IOException {
         String cur = url;
         java.util.Map<String, String> cookies =
@@ -1052,11 +1386,15 @@ public final class SourceResolver {
                         charset = cm.group(1);
                     }
                 }
+                FetchedPage page = new FetchedPage();
+                page.finalUrl = cur;
+                page.cookies = cookies;
                 try {
-                    return out.toString(charset);
+                    page.body = out.toString(charset);
                 } catch (Exception e) {
-                    return out.toString("UTF-8");
+                    page.body = out.toString("UTF-8");
                 }
+                return page;
             } finally {
                 c.disconnect();
             }
@@ -1208,25 +1546,61 @@ public final class SourceResolver {
 
     // ---------- nama file / ekstensi / mime ----------
 
+    // v1.21: Unicode (hanzi dll) DIPERTAHANKAN. Hanya karakter
+    // terlarang filesystem + kontrol yang diganti underscore.
+    // Regex lama [^a-zA-Z0-9._\- ] menghapus semua hanzi jadi "_".
+    static String cleanFileName(String name) {
+        if (name == null) {
+            return "";
+        }
+        String s = name.replaceAll("\\s+", " ")
+                .replaceAll("[/\\\\:*?\"<>|\\u0000-\\u001F\\u007F]", "_")
+                .trim();
+        // Titik/spasi di awal bikin file tersembunyi; di akhir
+        // ditolak sebagian filesystem/MediaStore.
+        s = s.replaceAll("^[. ]+", "").replaceAll("[. ]+$", "");
+        return s;
+    }
+
+    // Potong per code point (surrogate pair utuh) dengan batas
+    // karakter DAN byte UTF-8: 1 hanzi = 3 byte, batas nama file
+    // filesystem 255 byte, jadi batas karakter saja tidak cukup.
+    static String truncateFileName(String s, int maxChars, int maxBytes) {
+        StringBuilder out = new StringBuilder();
+        int chars = 0;
+        int bytes = 0;
+        for (int i = 0; i < s.length();) {
+            int cp = s.codePointAt(i);
+            int cpBytes = cp < 0x80 ? 1 : cp < 0x800 ? 2
+                    : cp < 0x10000 ? 3 : 4;
+            if (chars + 1 > maxChars || bytes + cpBytes > maxBytes) {
+                break;
+            }
+            out.appendCodePoint(cp);
+            chars++;
+            bytes += cpBytes;
+            i += Character.charCount(cp);
+        }
+        return out.toString().replaceAll("[. ]+$", "");
+    }
+
     static String safeBase(String title, String fallback) {
-        if (title == null || title.trim().isEmpty()) {
-            return fallback;
-        }
-        String s = title.replaceAll("[^a-zA-Z0-9._\\- ]", "_").trim();
-        if (s.length() > 100) {
-            s = s.substring(0, 100).trim();
-        }
+        String s = truncateFileName(cleanFileName(title), 100, 180);
         return s.isEmpty() ? fallback : s;
     }
 
     static String sanitizeFileName(String name) {
-        String s = name.replaceAll("[/\\\\:*?\"<>|]", "_").trim();
-        if (s.length() > 150) {
-            int dot = s.lastIndexOf('.');
-            String ext = dot > 0 ? s.substring(dot) : "";
-            s = s.substring(0, 150 - ext.length()) + ext;
+        String s = cleanFileName(name);
+        int dot = s.lastIndexOf('.');
+        String ext = "";
+        String base = s;
+        if (dot > 0 && s.length() - dot <= 11) {
+            ext = s.substring(dot);
+            base = s.substring(0, dot);
         }
-        return s.isEmpty() ? "download" : s;
+        base = truncateFileName(base, 150, 200);
+        s = base + ext;
+        return s.isEmpty() || s.equals(ext) ? "download" + ext : s;
     }
 
     private static String baseNameFromUrl(String url, String fallback) {

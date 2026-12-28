@@ -28,6 +28,7 @@ import org.schabi.newpipe.extractor.downloader.Response;
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException;
 import org.schabi.newpipe.extractor.stream.AudioStream;
 import org.schabi.newpipe.extractor.stream.StreamExtractor;
+import org.schabi.newpipe.extractor.stream.SubtitlesStream;
 import org.schabi.newpipe.extractor.stream.VideoStream;
 
 import java.io.ByteArrayOutputStream;
@@ -80,6 +81,8 @@ public class DownloadService extends Service {
     public static final String ACTION_STOP = "com.maya.ytdl.STOP";
     public static final String EXTRA_URL = "url";
     public static final String EXTRA_FMT = "fmt";
+    public static final String EXTRA_SUBTITLE = "subtitle";
+    public static final String EXTRA_FOLDER = "folder";
 
     private static final String CHANNEL_ID = "ytdl_download";
     private static final int NOTIF_ID = 1001;
@@ -92,12 +95,16 @@ public class DownloadService extends Service {
     private final java.util.List<ParallelDownloader> activeDownloaders =
             java.util.Collections.synchronizedList(
                     new java.util.ArrayList<ParallelDownloader>());
+    private final java.util.List<ResumableDownloader> activeResumable =
+            java.util.Collections.synchronizedList(
+                    new java.util.ArrayList<ResumableDownloader>());
     private Thread downloadThread;
     private volatile boolean cancelRequested = false;
     private PowerManager.WakeLock wakeLock;
     private long lastUiProgressMs = 0;
     private long lastNotifMs = 0;
     private String currentTitle = "";
+    private String folderUri;
 
     // Akuntansi progres gabungan (video slot 0 + audio slot 1) buat
     // persen, kecepatan (EMA), dan ETA yang ditampilkan ke pengguna.
@@ -205,6 +212,9 @@ public class DownloadService extends Service {
             }
             final String url = intent.getStringExtra(EXTRA_URL);
             final int fmt = intent.getIntExtra(EXTRA_FMT, 1);
+            final boolean subtitleOn =
+                    intent.getBooleanExtra(EXTRA_SUBTITLE, true);
+            folderUri = intent.getStringExtra(EXTRA_FOLDER);
             if (url == null || url.trim().isEmpty()) {
                 stopSelf();
                 return START_NOT_STICKY;
@@ -215,6 +225,9 @@ public class DownloadService extends Service {
             synchronized (activeDownloaders) {
                 activeDownloaders.clear();
             }
+            synchronized (activeResumable) {
+                activeResumable.clear();
+            }
             resetProgressAccounting(100);
             DownloadState.clearLog();
             DownloadState.setProgress(0);
@@ -224,7 +237,7 @@ public class DownloadService extends Service {
             downloadThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    runJob(url.trim(), fmt);
+                    runJob(url.trim(), fmt, subtitleOn);
                 }
             });
             downloadThread.start();
@@ -252,6 +265,11 @@ public class DownloadService extends Service {
                 d.cancel();
             }
         }
+        synchronized (activeResumable) {
+            for (ResumableDownloader d : activeResumable) {
+                d.cancel();
+            }
+        }
         if (downloadThread != null) {
             downloadThread.interrupt();
         }
@@ -259,7 +277,8 @@ public class DownloadService extends Service {
         log("Membatalkan download...");
     }
 
-    private void runJob(final String url, final int fmt) {
+    private void runJob(final String url, final int fmt,
+                        final boolean subtitleOn) {
         File tmpAudio = null;
         boolean success = false;
         boolean cancelled = false;
@@ -294,13 +313,27 @@ public class DownloadService extends Service {
                     log("Catatan: audio asli YouTube format ."
                             + ext + " (MP3 murni butuh converter).");
                 }
-                tmpAudio = downloadOne(pick.getContent(), "tmp_a", 24, 100, 0);
+                tmpAudio = downloadOne(pick.getContent(), "tmp_a", 24, 100, 0,
+                        null, resumeKeyFor(url, "a" + fmt));
                 saveToDownloads(tmpAudio,
                         safeName(title) + "." + ext,
                         StreamPicker.mimeOf(pick.getFormat(), "audio/mp4"));
                 DownloadState.setProgress(100);
-                DownloadState.setStatus("Selesai! File ada di folder Download HP.");
+                DownloadState.setStatus("Selesai! File ada di folder tujuan.");
                 log("SELESAI.");
+            }
+            if (subtitleOn && !cancelRequested) {
+                // v1.20: subtitle otomatis ikut sesudah video/audio.
+                // Gagal subtitle TIDAK menggagalkan download utama.
+                try {
+                    downloadSubtitle(ex, title);
+                } catch (Exception subErr) {
+                    log("Subtitle otomatis gagal: "
+                            + subErr.getMessage());
+                }
+                DownloadState.setProgress(100);
+                DownloadState.setStatus(
+                        "Selesai! File ada di folder tujuan.");
             }
             success = true;
         } catch (ParallelDownloader.CancelledException ce) {
@@ -328,7 +361,11 @@ public class DownloadService extends Service {
             }
             DownloadState.setProgress(0);
         } finally {
-            deleteQuietly(tmpAudio);
+            // v1.22: sukses saja file sementara dihapus; gagal/STOP
+            // .part + state resume disimpan buat lanjut DOWNLOAD lagi.
+            if (success) {
+                deleteQuietly(tmpAudio);
+            }
             // v1.15 (permintaan Madi): sesudah selesai sukses atau
             // dihentikan (STOP), form di-clear — kolom Link kosong,
             // deteksi + Format + progress bar reset. Log TIDAK
@@ -346,6 +383,44 @@ public class DownloadService extends Service {
         }
     }
 
+    // v1.20: subtitle YouTube -> file .srt di folder Download.
+    // Track dari extractor (VTT), prioritas Bahasa Indonesia;
+    // track bahasa lain dicoba auto-translate ke Indonesia dulu.
+    private void downloadSubtitle(StreamExtractor ex, String title)
+            throws Exception {
+        log("Download subtitle otomatis...");
+        List<SubtitlesStream> tracks =
+                ex.getSubtitles(org.schabi.newpipe.extractor.MediaFormat.VTT);
+        if (tracks == null || tracks.isEmpty()) {
+            tracks = ex.getSubtitlesDefault();
+        }
+        if (tracks == null || tracks.isEmpty()) {
+            throw new Exception("Video ini tidak punya subtitle "
+                    + "yang bisa diunduh.");
+        }
+        log("Subtitle tersedia: " + tracks.size() + " track.");
+        DownloadState.setProgress(50);
+        SubtitleDownloader.Result r = SubtitleDownloader.download(tracks);
+        log("Subtitle: bahasa asal " + r.sourceLang
+                + (r.autoGenerated ? " (otomatis)" : " (manual)")
+                + (r.translated
+                        ? ", diterjemahkan otomatis ke Indonesia" : "")
+                + " -> ." + r.langTag + ".srt");
+        File tmp = new File(getFilesDir(), "tmp_sub.srt");
+        try (FileOutputStream os = new FileOutputStream(tmp)) {
+            os.write(r.srt.getBytes("UTF-8"));
+        }
+        try {
+            saveToDownloads(tmp,
+                    safeName(title) + "." + r.langTag + ".srt",
+                    "application/x-subrip");
+        } finally {
+            deleteQuietly(tmp);
+        }
+        log("Subtitle selesai: " + safeName(title) + "."
+                + r.langTag + ".srt");
+    }
+
     // Alur video sama dengan v4: progresif extractor -> fallback client
     // Android -> gabung video-only + audio (MediaMuxer) -> 2 file terpisah.
     private void downloadVideo(StreamExtractor ex, String url,
@@ -353,20 +428,23 @@ public class DownloadService extends Service {
         File tmpVideo = null;
         File tmpAudio = null;
         File tmpMerged = null;
+        boolean saved = false;
         try {
             if (maxH < 1080) {
                 VideoStream prog = StreamPicker.pickVideo(
                         ex.getVideoStreams(), maxH);
                 if (prog != null) {
                     log("Video: " + prog.getResolution() + " (dengan suara)");
-                    tmpVideo = downloadOne(prog.getContent(), "tmp_v", 24, 100, 0);
+                    tmpVideo = downloadOne(prog.getContent(), "tmp_v", 24, 100, 0,
+                            null, resumeKeyFor(url, "v" + maxH));
                     saveToDownloads(tmpVideo,
                             safeName(title) + "."
                                     + StreamPicker.suffixOf(prog.getFormat()),
                             StreamPicker.mimeOf(prog.getFormat(), "video/mp4"));
                     DownloadState.setProgress(100);
-                    DownloadState.setStatus("Selesai! File ada di folder Download HP.");
+                    DownloadState.setStatus("Selesai! File ada di folder tujuan.");
                     log("SELESAI.");
+                    saved = true;
                     return;
                 }
                 log("Versi bersuara langsung (progresif) tidak ada dari"
@@ -379,12 +457,14 @@ public class DownloadService extends Service {
                 }
                 if (ap != null) {
                     log("Video: " + ap.height + "p (dengan suara, via Android)");
-                    tmpVideo = downloadOne(ap.url, "tmp_v", 24, 100, 0);
+                    tmpVideo = downloadOne(ap.url, "tmp_v", 24, 100, 0,
+                            null, resumeKeyFor(url, "v" + maxH));
                     saveToDownloads(tmpVideo, safeName(title) + ".mp4",
                             "video/mp4");
                     DownloadState.setProgress(100);
-                    DownloadState.setStatus("Selesai! File ada di folder Download HP.");
+                    DownloadState.setStatus("Selesai! File ada di folder tujuan.");
                     log("SELESAI.");
+                    saved = true;
                     return;
                 }
             }
@@ -414,7 +494,8 @@ public class DownloadService extends Service {
                 @Override
                 public void run() {
                     try {
-                        both[0] = downloadOne(vUrl, "tmp_v", 24, 92, 0);
+                        both[0] = downloadOne(vUrl, "tmp_v", 24, 92, 0,
+                                null, resumeKeyFor(url, "v" + maxH));
                     } catch (Exception e) {
                         synchronized (bothErr) {
                             if (bothErr[0] == null) {
@@ -429,7 +510,8 @@ public class DownloadService extends Service {
                 @Override
                 public void run() {
                     try {
-                        both[1] = downloadOne(aUrl, "tmp_a", 6, 92, 1);
+                        both[1] = downloadOne(aUrl, "tmp_a", 6, 92, 1,
+                                null, resumeKeyFor(url, "a" + maxH));
                     } catch (Exception e) {
                         synchronized (bothErr) {
                             if (bothErr[0] == null) {
@@ -471,9 +553,10 @@ public class DownloadService extends Service {
             if (cancelRequested) {
                 throw new ParallelDownloader.CancelledException();
             }
+            saved = true;
             if (merged) {
                 DownloadState.setProgress(100);
-                DownloadState.setStatus("Selesai! File ada di folder Download HP.");
+                DownloadState.setStatus("Selesai! File ada di folder tujuan.");
                 log("SELESAI (video+suara digabung).");
             } else {
                 saveToDownloads(tmpVideo,
@@ -486,8 +569,16 @@ public class DownloadService extends Service {
                         + "_video (tanpa suara) dan _audio.");
             }
         } finally {
-            deleteQuietly(tmpVideo);
-            deleteQuietly(tmpAudio);
+            // v1.22: gagal/STOP jangan hapus .part video/audio,
+            // DOWNLOAD lagi link+format sama = resume potongan.
+            if (saved) {
+                deleteQuietly(tmpVideo);
+                deleteQuietly(tmpAudio);
+            } else if (tmpVideo != null || tmpAudio != null) {
+                log("Progres download tersimpan. Tekan DOWNLOAD lagi "
+                        + "link+format yang sama buat lanjut, "
+                        + "tidak dari nol.");
+            }
             deleteQuietly(tmpMerged);
         }
     }
@@ -553,7 +644,9 @@ public class DownloadService extends Service {
                 maxPctShown = pct;
             }
             StringBuilder sb = new StringBuilder();
-            sb.append("Download... ").append(pct).append("%");
+            sb.append("Download... ").append(pct).append("% \u2022 ")
+                    .append(formatSize(aggDown)).append(" / ")
+                    .append(formatSize(aggTotal));
             if (speedEmaBps > 0) {
                 sb.append(" \u2022 ").append(formatSpeed(speedEmaBps));
                 long remain = aggTotal - aggDown;
@@ -603,11 +696,54 @@ public class DownloadService extends Service {
     private File downloadOne(final String streamUrl, String prefix,
                              int connections, final int capPct,
                              final int slot) throws Exception {
-        final File tmp = File.createTempFile(prefix, ".bin", tmpDir());
+        return downloadOne(streamUrl, prefix, connections, capPct, slot,
+                null);
+    }
+
+    // Kunci resume YouTube: video+format sama = .part yang sama,
+    // walau URL stream-nya baru tiap resolve. Ukuran total tetap
+    // divalidasi downloader, beda ukuran = mulai bersih.
+    private String resumeKeyFor(String pageUrl, String suffix) {
+        String id = extractVideoId(pageUrl);
+        return resumeKey((id != null ? id : pageUrl) + "|" + suffix,
+                suffix);
+    }
+
+    private File downloadOne(final String streamUrl, String prefix,
+                             int connections, final int capPct,
+                             final int slot,
+                             java.util.Map<String, String> headers)
+            throws Exception {
+        return downloadOne(streamUrl, prefix, connections, capPct, slot,
+                headers, null);
+    }
+
+    private File downloadOne(final String streamUrl, String prefix,
+                             int connections, final int capPct,
+                             final int slot,
+                             java.util.Map<String, String> headers,
+                             String resumeKey)
+            throws Exception {
+        final File tmp;
+        final File state;
+        if (resumeKey != null) {
+            tmp = new File(resumeDir(), resumeKey + ".part");
+            state = new File(resumeDir(), resumeKey + ".state");
+        } else {
+            tmp = File.createTempFile(prefix, ".bin", tmpDir());
+            state = null;
+        }
         if (slot == 0 && progressCapPct != capPct) {
             resetProgressAccounting(capPct);
         }
         final ParallelDownloader dl = new ParallelDownloader(connections);
+        dl.setExtraHeaders(headers);
+        dl.setLogListener(new ParallelDownloader.LogListener() {
+            @Override
+            public void onLog(String s) {
+                log(s);
+            }
+        });
         activeDownloaders.add(dl);
         try {
             dl.download(streamUrl, tmp,
@@ -616,7 +752,9 @@ public class DownloadService extends Service {
                         public void onProgress(long downloaded, long total) {
                             onSlotProgress(slot, downloaded, total);
                         }
-                    });
+                    }, state);
+            // Sukses: state resume tidak dibutuhkan lagi.
+            deleteQuietly(state);
         } finally {
             activeDownloaders.remove(dl);
         }
@@ -695,17 +833,121 @@ public class DownloadService extends Service {
                                 ? " (" + hr.note + ")" : ""));
                 saveToDownloads(tmp, name,
                         hr.fmp4 ? "video/mp4" : "video/mp2t");
+            } else if (r.kind == SourceResolver.Kind.DIRECT_FILE
+                    || r.kind == SourceResolver.Kind.DIRECT_VIDEO
+                    || r.kind == SourceResolver.Kind.DIRECT_AUDIO) {
+                // MMD 1.18: file langsung / Drive lewat downloader
+                // multi-connection + resume per segmen. File .part
+                // persisten: STOP / gagal / app mati tidak menghapus
+                // progres, start link yang sama = lanjut.
+                tmp = downloadResumable(url, r);
+                saveToDownloads(tmp, r.fileName,
+                        r.mime != null ? r.mime : "application/octet-stream");
+                deleteQuietly(tmp);
+                deleteQuietly(stateFileFor(url, r.fileName));
+                tmp = null;
             } else {
-                tmp = downloadOne(r.mediaUrl, "tmp_g", 24, 100, 0);
+                tmp = downloadOne(r.mediaUrl, "tmp_g", 24, 100, 0, r.headers);
                 saveToDownloads(tmp, r.fileName,
                         r.mime != null ? r.mime : "application/octet-stream");
             }
             DownloadState.setProgress(100);
-            DownloadState.setStatus("Selesai! File ada di folder Download HP.");
+            DownloadState.setStatus("Selesai! File ada di folder tujuan.");
             log("SELESAI.");
+        } catch (ParallelDownloader.CancelledException ce) {
+            log("Progres segmen tersimpan. Jalankan link yang sama "
+                    + "buat resume, tidak dari nol.");
+            throw ce;
+        } catch (Exception e) {
+            if (r.kind == SourceResolver.Kind.DIRECT_FILE
+                    || r.kind == SourceResolver.Kind.DIRECT_VIDEO
+                    || r.kind == SourceResolver.Kind.DIRECT_AUDIO) {
+                log("Progres segmen tersimpan. Jalankan link yang sama "
+                        + "buat resume, tidak dari nol.");
+            }
+            throw e;
         } finally {
+            // tmp hanya non-null buat jalur non-resumable; .part
+            // resumable sengaja TIDAK dihapus di sini.
             deleteQuietly(tmp);
         }
+    }
+
+    // ---------- downloader resumable (1.18) ----------
+
+    private File resumeDir() {
+        File d = new File(getFilesDir(), "resume");
+        if (!d.exists()) {
+            d.mkdirs();
+        }
+        return d;
+    }
+
+    private String resumeKey(String url, String fileName) {
+        try {
+            java.security.MessageDigest md =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            byte[] h = md.digest((url + "\n" + fileName)
+                    .getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8; i++) {
+                sb.append(String.format("%02x", h[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString((url + fileName).hashCode());
+        }
+    }
+
+    private File partFileFor(String url, String fileName) {
+        return new File(resumeDir(),
+                resumeKey(url, fileName) + ".part");
+    }
+
+    private File stateFileFor(String url, String fileName) {
+        return new File(resumeDir(),
+                resumeKey(url, fileName) + ".state");
+    }
+
+    private File downloadResumable(String url, SourceResolver.Result r)
+            throws Exception {
+        File part = partFileFor(url, r.fileName);
+        File state = stateFileFor(url, r.fileName);
+        boolean isDrive = SourceResolver.driveFileId(url) != null;
+        // Kecepatan penuh: 16 koneksi umum, 8 buat Drive (lebih
+        // dari itu Drive mulai rate-limit / quota).
+        int connections = isDrive ? 8 : 16;
+        log("Downloader: " + connections + " koneksi paralel, "
+                + "resume per segmen aktif.");
+        resetProgressAccounting(100);
+        final ResumableDownloader dl =
+                new ResumableDownloader(connections);
+        dl.setExtraHeaders(r.headers);
+        dl.setLogListener(new ResumableDownloader.LogListener() {
+            @Override
+            public void onLog(String s) {
+                log(s);
+            }
+        });
+        activeResumable.add(dl);
+        try {
+            dl.download(r.mediaUrl, part, state,
+                    new ResumableDownloader.ProgressListener() {
+                        @Override
+                        public void onProgress(long downloaded,
+                                               long total) {
+                            onSlotProgress(0, downloaded, total);
+                        }
+                    });
+        } catch (ResumableDownloader.CancelledException ce) {
+            throw new ParallelDownloader.CancelledException();
+        } finally {
+            activeResumable.remove(dl);
+        }
+        if (cancelRequested) {
+            throw new ParallelDownloader.CancelledException();
+        }
+        return part;
     }
 
     private static String formatSize(long bytes) {
@@ -800,6 +1042,62 @@ public class DownloadService extends Service {
     // Android 10+: entri MediaStore + salin stream buffer 4 MB
     // (tulis sekuensial potongan besar, bukan transferTo ke FD FUSE
     // yang jatuh ke potongan kecil).
+    private void saveToMoviesProgress(File merged, String fileName,
+                                      long total, long startMs)
+            throws IOException {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            File dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_MOVIES);
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            File dest = new File(dir, fileName);
+            try (InputStream is = new FileInputStream(merged);
+                 OutputStream os = new FileOutputStream(dest)) {
+                copyStreamProgress(is, os, total, startMs);
+            }
+            MediaScannerConnection.scanFile(this,
+                    new String[]{dest.getAbsolutePath()}, null, null);
+        } else {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
+            v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+            v.put(MediaStore.Video.Media.RELATIVE_PATH,
+                    Environment.DIRECTORY_MOVIES);
+            v.put(MediaStore.Video.Media.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) {
+                throw new IOException("MediaStore Movies insert gagal.");
+            }
+            try {
+                try (OutputStream os =
+                             getContentResolver().openOutputStream(uri);
+                     InputStream is = new FileInputStream(merged)) {
+                    if (os == null) {
+                        throw new IOException("openOutputStream gagal.");
+                    }
+                    copyStreamProgress(is, os, total, startMs);
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Video.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+            } catch (IOException | RuntimeException e) {
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Exception ignored) {
+                }
+                throw e;
+            }
+        }
+        double secs = (System.currentTimeMillis() - startMs) / 1000.0;
+        log(String.format(java.util.Locale.US,
+                "Disimpan ke folder Video: %s (pindah %.1f dtk, "
+                        + "%.0f MB, %.0f MB/s).",
+                fileName, secs, total / 1048576.0,
+                total / 1048576.0 / Math.max(0.1, secs)));
+    }
+
     private void moveMergedToDownloads(File merged, String fileName)
             throws IOException {
         long total = merged.length();
@@ -809,6 +1107,27 @@ public class DownloadService extends Service {
         DownloadState.setStatus("Lagi pindah ke Download... 0%");
         DownloadState.setProgress(96);
         updateNotification("Lagi pindah ke Download... 0%", 96);
+        if (folderUri == null || folderUri.isEmpty()) {
+            try {
+                // Belum pilih folder: hasil gabungan ke Video.
+                // Salin dengan progres lewat saveToMoviesProgress.
+                saveToMoviesProgress(merged, fileName, total, startMs);
+                return;
+            } catch (Exception e) {
+                log("Folder Video tidak bisa diakses ("
+                        + e.getMessage()
+                        + "), pindah ke folder Download bawaan.");
+            }
+        }
+        if (saveToChosenFolder(merged, fileName, "video/mp4", true)) {
+            double secsChosen =
+                    (System.currentTimeMillis() - startMs) / 1000.0;
+            log(String.format(java.util.Locale.US,
+                    "Pindah selesai %.1f dtk (%.0f MB, %.0f MB/s).",
+                    secsChosen, total / 1048576.0,
+                    total / 1048576.0 / Math.max(0.1, secsChosen)));
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentValues v = new ContentValues();
             v.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
@@ -861,7 +1180,7 @@ public class DownloadService extends Service {
                 "Pindah selesai %.1f dtk (%.0f MB, %.0f MB/s).",
                 secs, total / 1048576.0,
                 total / 1048576.0 / Math.max(0.1, secs)));
-        log("Disimpan: " + fileName);
+        log("Disimpan ke folder Download: " + fileName);
     }
 
     private void copyStreamProgress(InputStream in, OutputStream out,
@@ -1125,8 +1444,259 @@ public class DownloadService extends Service {
         return -1;
     }
 
+    // v1.20: simpan ke folder pilihan Madi (SAF). Gagal apa pun
+    // (izin hilang, folder terhapus) -> false, pemanggil fallback
+    // ke folder Download bawaan. Download tidak boleh gagal
+    // gara-gara folder pilihan.
+    private boolean saveToChosenFolder(File tmp, String fileName,
+                                       String mime, boolean progress) {
+        return saveToChosenFolder(tmp, fileName, mime, progress, null);
+    }
+
+    private boolean saveToChosenFolder(File tmp, String fileName,
+                                       String mime, boolean progress,
+                                       String subFolder) {
+        if (folderUri == null || folderUri.isEmpty()) {
+            return false;
+        }
+        try {
+            Uri tree = Uri.parse(folderUri);
+            String docId = android.provider.DocumentsContract
+                    .getTreeDocumentId(tree);
+            Uri parent = android.provider.DocumentsContract
+                    .buildDocumentUriUsingTree(tree, docId);
+            if (subFolder != null) {
+                parent = findOrCreateSubFolder(tree, docId, subFolder);
+            }
+            Uri dest = android.provider.DocumentsContract
+                    .createDocument(getContentResolver(), parent,
+                            mime, fileName);
+            if (dest == null) {
+                throw new IOException("createDocument gagal.");
+            }
+            try (OutputStream os =
+                         getContentResolver().openOutputStream(dest);
+                 InputStream is = new FileInputStream(tmp)) {
+                if (os == null) {
+                    throw new IOException("openOutputStream gagal.");
+                }
+                if (progress) {
+                    copyStreamProgress(is, os, tmp.length(),
+                            System.currentTimeMillis());
+                } else {
+                    copyStream(is, os);
+                }
+            }
+            log("Disimpan ke folder pilihan"
+                    + (subFolder != null ? "/" + subFolder : "")
+                    + ": " + fileName);
+            return true;
+        } catch (Exception e) {
+            log("Folder pilihan tidak bisa diakses (" + e.getMessage()
+                    + "), simpan ke folder Download bawaan.");
+            return false;
+        }
+    }
+
+    // Cari subfolder di folder pilihan, buat kalau belum ada.
+    private Uri findOrCreateSubFolder(Uri tree, String parentDocId,
+                                      String name) throws IOException {
+        Uri children = android.provider.DocumentsContract
+                .buildChildDocumentsUriUsingTree(tree, parentDocId);
+        try (android.database.Cursor c = getContentResolver().query(
+                children,
+                new String[]{
+                        android.provider.DocumentsContract.Document
+                                .COLUMN_DOCUMENT_ID,
+                        android.provider.DocumentsContract.Document
+                                .COLUMN_DISPLAY_NAME,
+                        android.provider.DocumentsContract.Document
+                                .COLUMN_MIME_TYPE},
+                null, null, null)) {
+            if (c != null) {
+                while (c.moveToNext()) {
+                    if (name.equalsIgnoreCase(c.getString(1))
+                            && android.provider.DocumentsContract
+                                    .Document.MIME_TYPE_DIR
+                                    .equals(c.getString(2))) {
+                        return android.provider.DocumentsContract
+                                .buildDocumentUriUsingTree(
+                                        tree, c.getString(0));
+                    }
+                }
+            }
+        }
+        Uri parent = android.provider.DocumentsContract
+                .buildDocumentUriUsingTree(tree, parentDocId);
+        Uri created = android.provider.DocumentsContract
+                .createDocument(getContentResolver(), parent,
+                        android.provider.DocumentsContract.Document
+                                .MIME_TYPE_DIR, name);
+        if (created == null) {
+            throw new IOException("buat subfolder " + name + " gagal.");
+        }
+        return created;
+    }
+
+    static boolean isAudioFile(String fileName, String mime) {
+        if (mime != null && mime.startsWith("audio/")) {
+            return true;
+        }
+        String n = fileName.toLowerCase(java.util.Locale.US);
+        return n.endsWith(".mp3") || n.endsWith(".m4a")
+                || n.endsWith(".aac") || n.endsWith(".ogg")
+                || n.endsWith(".opus") || n.endsWith(".wav")
+                || n.endsWith(".flac") || n.endsWith(".webm-audio");
+    }
+
+    static boolean isVideoFile(String fileName, String mime) {
+        if (mime != null && mime.startsWith("video/")) {
+            return true;
+        }
+        String n = fileName.toLowerCase(java.util.Locale.US);
+        return n.endsWith(".mp4") || n.endsWith(".mkv")
+                || n.endsWith(".webm") || n.endsWith(".mov")
+                || n.endsWith(".ts") || n.endsWith(".avi")
+                || n.endsWith(".3gp") || n.endsWith(".srt");
+    }
+
+    // v1.20: audio otomatis ke folder Music publik.
+    private void saveToMusic(File tmp, String fileName, String mime)
+            throws IOException {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Audio.Media.DISPLAY_NAME, fileName);
+            v.put(MediaStore.Audio.Media.MIME_TYPE, mime);
+            v.put(MediaStore.Audio.Media.RELATIVE_PATH,
+                    Environment.DIRECTORY_MUSIC);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) {
+                throw new IOException("MediaStore Music insert gagal.");
+            }
+            try (OutputStream os =
+                         getContentResolver().openOutputStream(uri);
+                 InputStream is = new FileInputStream(tmp)) {
+                if (os == null) {
+                    throw new IOException("openOutputStream gagal.");
+                }
+                copyStream(is, os);
+            }
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_MUSIC);
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            File dest = new File(dir, fileName);
+            try (InputStream is = new FileInputStream(tmp);
+                 OutputStream os = new FileOutputStream(dest)) {
+                copyStream(is, os);
+            }
+            MediaScannerConnection.scanFile(this,
+                    new String[]{dest.getAbsolutePath()}, null, null);
+        }
+        log("Disimpan ke folder Music: " + fileName);
+    }
+
+    // v1.20: video + subtitle otomatis ke folder Video/Movies
+    // publik (kalau aa belum pilih folder khusus).
+    private void saveToMovies(File tmp, String fileName, String mime)
+            throws IOException {
+        boolean isSub = fileName.toLowerCase(java.util.Locale.US)
+                .endsWith(".srt");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isSub) {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
+            v.put(MediaStore.Video.Media.MIME_TYPE, mime);
+            v.put(MediaStore.Video.Media.RELATIVE_PATH,
+                    Environment.DIRECTORY_MOVIES);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) {
+                throw new IOException("MediaStore Movies insert gagal.");
+            }
+            try (OutputStream os =
+                         getContentResolver().openOutputStream(uri);
+                 InputStream is = new FileInputStream(tmp)) {
+                if (os == null) {
+                    throw new IOException("openOutputStream gagal.");
+                }
+                copyStream(is, os);
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // .srt bukan media video: tulis ke Movies lewat
+            // koleksi Downloads dengan RELATIVE_PATH Movies.
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+            v.put(MediaStore.Downloads.MIME_TYPE, mime);
+            v.put(MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_MOVIES);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) {
+                throw new IOException("MediaStore Movies insert gagal.");
+            }
+            try (OutputStream os =
+                         getContentResolver().openOutputStream(uri);
+                 InputStream is = new FileInputStream(tmp)) {
+                if (os == null) {
+                    throw new IOException("openOutputStream gagal.");
+                }
+                copyStream(is, os);
+            }
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_MOVIES);
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            File dest = new File(dir, fileName);
+            try (InputStream is = new FileInputStream(tmp);
+                 OutputStream os = new FileOutputStream(dest)) {
+                copyStream(is, os);
+            }
+            MediaScannerConnection.scanFile(this,
+                    new String[]{dest.getAbsolutePath()}, null, null);
+        }
+        log("Disimpan ke folder Video: " + fileName);
+    }
+
     private void saveToDownloads(File tmp, String fileName, String mime)
             throws IOException {
+        if (isAudioFile(fileName, mime)) {
+            // Audio (MP3/M4A/MP4-audio) otomatis ke Music:
+            // subfolder Music kalau ada folder pilihan, kalau
+            // tidak / gagal, folder Music publik.
+            if (saveToChosenFolder(tmp, fileName, mime, false,
+                    "Music")) {
+                return;
+            }
+            try {
+                saveToMusic(tmp, fileName, mime);
+                return;
+            } catch (Exception e) {
+                log("Folder Music tidak bisa diakses ("
+                        + e.getMessage()
+                        + "), simpan ke folder Download bawaan.");
+            }
+        } else if (isVideoFile(fileName, mime)) {
+            // Video + subtitle .srt: folder pilihan aa menang;
+            // belum pilih -> otomatis folder Video/Movies.
+            if (saveToChosenFolder(tmp, fileName, mime, false)) {
+                return;
+            }
+            try {
+                saveToMovies(tmp, fileName, mime);
+                return;
+            } catch (Exception e) {
+                log("Folder Video tidak bisa diakses ("
+                        + e.getMessage()
+                        + "), simpan ke folder Download bawaan.");
+            }
+        }
+        // ZIP/RAR/APK/PDF/gambar/lain-lain: folder Download saja,
+        // tidak ikut folder pilihan video, tidak ke Music.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentValues v = new ContentValues();
             v.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
@@ -1156,7 +1726,7 @@ public class DownloadService extends Service {
             MediaScannerConnection.scanFile(this,
                     new String[]{dest.getAbsolutePath()}, null, null);
         }
-        log("Disimpan: " + fileName);
+        log("Disimpan ke folder Download: " + fileName);
     }
 
     private static void copyStream(InputStream in, OutputStream out)
@@ -1174,15 +1744,10 @@ public class DownloadService extends Service {
         }
     }
 
+    // v1.21: satu jalur sanitasi dengan SourceResolver supaya nama
+    // video dan .srt selalu sama persis dan hanzi tidak terhapus.
     private static String safeName(String title) {
-        String s = title.replaceAll("[^a-zA-Z0-9._\\- ]", "_").trim();
-        if (s.isEmpty()) {
-            s = "video";
-        }
-        if (s.length() > 100) {
-            s = s.substring(0, 100);
-        }
-        return s;
+        return SourceResolver.safeBase(title, "video");
     }
 
     private static final Pattern[] VIDEO_ID_PATTERNS = new Pattern[]{
@@ -1332,7 +1897,7 @@ public class DownloadService extends Service {
                 return;
             }
             String text = success
-                    ? "Selesai! File ada di folder Download HP."
+                    ? "Selesai! File ada di folder tujuan."
                     : DownloadState.status;
             NotificationManager nm = (NotificationManager)
                     getSystemService(Context.NOTIFICATION_SERVICE);

@@ -398,12 +398,12 @@ public final class HlsDownloader {
     private static byte[] fetchSegment(Segment s, byte[] buf)
             throws IOException {
         IOException last = null;
-        for (int attempt = 1; attempt <= 4; attempt++) {
+        for (int attempt = 1; attempt <= 8; attempt++) {
             HttpURLConnection c = null;
             try {
                 c = (HttpURLConnection) new URL(s.url).openConnection();
                 c.setConnectTimeout(20000);
-                c.setReadTimeout(60000);
+                c.setReadTimeout(20000);
                 c.setRequestProperty("User-Agent", UA);
                 if (s.rangeLength > 0) {
                     c.setRequestProperty("Range", "bytes=" + s.rangeStart
